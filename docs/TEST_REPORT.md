@@ -1,0 +1,25 @@
+# 技术审计与 Android 测试报告
+
+日期 2026-12-07。环境为 JDK 17、Gradle 8.11.1、AGP 8.9.2、SDK 35、NDK r28c 和 CMake 3.22.1。Android 15 API 35 x86_64 手机模拟器，内存页 4096 字节，GLES 软件转译。
+
+## CalibRaw 上游
+
+- 实际浅克隆固定提交 `1ceae7f06bb84ad818fc36c9b2c423a9b42ce9f2`。Windows 源码 `assembleDebug -PcalibrawAbis=arm64-v8a` 进入 `configureCMakeDebug[arm64-v8a]`，在 `find_program(CALIBRAW_MAKE_EXECUTABLE NAMES gmake make REQUIRED)` 处失败。上游 Gradle/CMake 还依赖 POSIX 构建工具和 libiconv、GLib、Lensfun、ONNX Runtime。
+- 下载官方 [CalibRaw v1.5.1](https://github.com/Duecki1/CalibRaw/releases/tag/v1.5.1) ARM64 APK，模拟器通过 ABI 转译安装。两次启动均在 `android-activity 0.6.1` 的 `src/init.rs:277` 报 `Failed to get Application instance: JavaException` 并原生退出。此环境无法用 CalibRaw 完成 RAW 导入或导出。
+
+## 清影独立研究 APK
+
+- `:app:assembleDebug` 和 `:app:assembleDebugAndroidTest` 构建通过。应用和测试 APK 安装通过。
+- Android 仪器化测试 **3 项通过**，覆盖 +1 EV / −2 EV 线性倍率、相对暖冷和色调矩阵、参数 JSON 往返与非法参数、损坏输入、五份真实 A7C II 文件传感器解码与修改、JPEG 编码和尺寸、居中方形裁剪、原始 SHA-256 保持不变。
+- 实际 SAF 选择并打开 6865，使用 Compose 曝光、暖冷、色调及 JPEG 导出。重启后恢复了文件及参数，另实测暖冷参数撤销、重做和原图对比。实地导出的 7008 × 4672 JPEG 经 Pillow 读取与完整性检查。GLES 日志报告 Android Emulator OpenGL ES Translator (Google SwiftShader)，并实际渲染照片。
+- `apksigner verify` 通过。APK 内每个 ABI 的 `libqingying.so` 与 `libandroidx.graphics.path.so` 共四份 ELF 的各 `LOAD` 段均为 `0x4000` 对齐。`zipalign -c -P 16 -v 4` 通过。在 Android 15 Google APIs 16 KB x86_64 系统镜像运行，`getconf PAGE_SIZE` 返回 16384。首次测试被系统服务崩溃中断，系统恢复后重跑 **3 项通过**。五份 RAW 的输出尺寸、JPEG 字节数和源哈希与 4 KB 测试一致。ARM64 真机运行仍待验收。
+- ColorChecker ΔE00、与桌面显影器对照、GPU/CPU 逐像素误差、整图与分块一致性、低内存及失败注入未完成。
+
+## 复现
+
+用 `python scripts/fetch-fixtures.py <fixtures>` 获取并校验样本。安装 app 和 AndroidTest 产物，通过 `adb push` 将样本传入 `/data/local/tmp/`，再用 `adb shell run-as studio.qingying.raw` 将其复制到应用 `files/` 目录。依次命名为 `6865.ARW` 至 `6869.ARW`，运行下方命令。
+
+```text
+adb shell "am instrument -w --user 0 -e samples 6865.ARW,6866.ARW,6867.ARW,6868.ARW,6869.ARW studio.qingying.raw.test/androidx.test.runner.AndroidJUnitRunner"
+adb logcat -d -s RawStudioTest:I
+```

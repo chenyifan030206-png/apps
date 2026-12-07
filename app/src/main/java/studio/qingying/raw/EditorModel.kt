@@ -1,0 +1,249 @@
+package studio.qingying.raw
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+
+data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camera: String, val iso: Float)
+
+data class Edits(
+    val ev: Float = 0f, val warmth: Float = 0f, val tint: Float = 0f,
+    val contrast: Float = 0f, val shadows: Float = 0f, val highlights: Float = 0f,
+    val crop: Int = 0
+) {
+    fun json() = JSONObject().apply {
+        put("version", 1)
+        put("ev", ev.toDouble())
+        put("warmth", warmth.toDouble())
+        put("tint", tint.toDouble())
+        put("contrast", contrast.toDouble())
+        put("shadows", shadows.toDouble())
+        put("highlights", highlights.toDouble())
+        put("crop", crop)
+    }
+
+    companion object {
+        fun read(encoded: String): Edits {
+            val json = JSONObject(encoded)
+            require(json.getInt("version") == 1)
+            fun value(name: String, range: ClosedFloatingPointRange<Float>): Float {
+                val value = json.getDouble(name).toFloat()
+                require(value.isFinite() && value in range)
+                return value
+            }
+            return Edits(value("ev", -4f..4f), value("warmth", -1f..1f), value("tint", -1f..1f),
+                value("contrast", -1f..1f), value("shadows", -1f..1f), value("highlights", -1f..1f),
+                json.getInt("crop").also { require(it in 0..3) })
+        }
+    }
+}
+
+internal object NativeRaw {
+    init { System.loadLibrary("qingying") }
+    external fun decode(path: String): Proxy
+    external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
+    external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
+                           contrast: Float, shadows: Float, highlights: Float): IntArray
+    external fun exportJpeg(path: String, output: String, ev: Float, warmth: Float, tint: Float,
+                            contrast: Float, shadows: Float, highlights: Float, crop: Int, quality: Int): IntArray
+}
+
+internal class EditorModel(app: Application) : AndroidViewModel(app) {
+    private val resolver = app.contentResolver
+    private val store = app.getSharedPreferences("raw_projects", Context.MODE_PRIVATE)
+    private val cache = app.cacheDir
+    private var input: File? = null
+    private var source: Uri? = null
+    private var reopen: Uri? = store.getString("last", null)?.let(Uri::parse)
+    private val undoStack = ArrayDeque<Edits>()
+    private val redoStack = ArrayDeque<Edits>()
+    private var gestureStart: Edits? = null
+
+    var proxy by mutableStateOf<Proxy?>(null)
+        private set
+    var edits by mutableStateOf(Edits())
+        private set
+    var title by mutableStateOf("")
+        private set
+    var status by mutableStateOf("")
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var canUndo by mutableStateOf(false)
+        private set
+    var canRedo by mutableStateOf(false)
+        private set
+    var quality by mutableStateOf(95)
+
+    init {
+        // This folder contains only fully disposable source copies and staged JPEGs.
+        cache.listFiles()?.filter { it.name.startsWith("rawstudio-") }?.forEach(File::delete)
+        reopen?.let { open(it, restore = true) }
+    }
+
+    fun open(uri: Uri, restore: Boolean = false) {
+        if (busy) return
+        finishEdit()
+        busy = true
+        status = "正在读取传感器数据…"
+        viewModelScope.launch {
+            var staged: File? = null
+            try {
+                if (!restore) {
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val loaded = withContext(Dispatchers.IO) {
+                    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "原始照片"
+                    val file = File.createTempFile("rawstudio-", ".raw", cache)
+                    staged = file
+                    val stream = resolver.openInputStream(uri) ?: throw IOException("文件不可读取")
+                    stream.use { from ->
+                        file.outputStream().use { to ->
+                            val buffer = ByteArray(128 * 1024)
+                            var bytes = 0L
+                            while (true) {
+                                val size = from.read(buffer)
+                                if (size < 0) break
+                                bytes += size
+                                if (bytes > 256L * 1024 * 1024) throw IOException("RAW 文件超过 256 MB")
+                                to.write(buffer, 0, size)
+                            }
+                        }
+                    }
+                    val start = System.nanoTime()
+                    val frame = NativeRaw.decode(file.absolutePath)
+                    android.util.Log.i("RawStudio", "RAW proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
+                    Triple(name, file, frame)
+                }
+                input?.delete()
+                source = uri
+                input = loaded.second
+                staged = null
+                title = loaded.first
+                edits = store.getString(uri.toString(), null)
+                    ?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
+                undoStack.clear()
+                redoStack.clear()
+                refreshHistory()
+                proxy = loaded.third
+                saveEdits(edits)
+                status = ""
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status = "无法打开照片 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+            } finally {
+                staged?.delete()
+                busy = false
+            }
+        }
+    }
+
+    fun update(value: Edits) {
+        if (busy || proxy == null || value == edits) return
+        if (gestureStart == null) gestureStart = edits
+        edits = value
+        saveEdits(value)
+    }
+
+    fun finishEdit() {
+        gestureStart?.let {
+            if (it != edits) {
+                if (undoStack.size == 64) undoStack.removeFirst()
+                undoStack.addLast(it)
+                redoStack.clear()
+            }
+        }
+        gestureStart = null
+        refreshHistory()
+    }
+
+    fun undo() {
+        finishEdit()
+        if (busy) return
+        val previous = undoStack.removeLastOrNull() ?: return
+        redoStack.addLast(edits)
+        edits = previous
+        saveEdits(edits)
+        refreshHistory()
+    }
+
+    fun redo() {
+        finishEdit()
+        if (busy) return
+        val next = redoStack.removeLastOrNull() ?: return
+        undoStack.addLast(edits)
+        edits = next
+        saveEdits(edits)
+        refreshHistory()
+    }
+
+    fun export(uri: Uri) {
+        val file = input ?: return
+        if (busy || uri == source) return
+        finishEdit()
+        val p = edits
+        val jpegQuality = quality
+        busy = true
+        status = "正在以 RAW 尺寸显影和编码…"
+        viewModelScope.launch {
+            try {
+                val dimensions = withContext(Dispatchers.IO) {
+                    val temp = File.createTempFile("rawstudio-", ".jpg", cache)
+                    try {
+                        val start = System.nanoTime()
+                        val size = NativeRaw.exportJpeg(file.absolutePath, temp.absolutePath, p.ev, p.warmth, p.tint,
+                            p.contrast, p.shadows, p.highlights, p.crop, jpegQuality)
+                        val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
+                        stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
+                        android.util.Log.i("RawStudio", "JPEG ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
+                        size
+                    } finally {
+                        temp.delete()
+                    }
+                }
+                status = "JPEG 已保存 · ${dimensions[0]} × ${dimensions[1]}"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status = "导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun saveEdits(value: Edits) {
+        val uri = source?.toString() ?: return
+        store.edit().putString("last", uri).putString(uri, value.json().toString()).apply()
+    }
+
+    private fun refreshHistory() {
+        canUndo = undoStack.isNotEmpty()
+        canRedo = redoStack.isNotEmpty()
+    }
+}
+
+internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
+    val pixels = NativeRaw.renderCpu(proxy.rgb, ev, warmth, tint, contrast, shadows, highlights)
+    return Bitmap.createBitmap(pixels, proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
+}
+
+internal fun Float.decimals(places: Int = 2) = String.format(Locale.ROOT, "%.${places}f", this)

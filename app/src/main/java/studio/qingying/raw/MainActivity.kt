@@ -1,0 +1,248 @@
+package studio.qingying.raw
+
+import android.app.ActivityManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private val amber = Color(0xFFE6AE65)
+private val canvas = Color(0xFF101010)
+private val panel = Color(0xFF1B1B1D)
+private val colors = darkColorScheme(primary = amber, onPrimary = Color(0xFF211707),
+    background = Color(0xFF141415), surface = panel, onSurface = Color(0xFFEDE9E3),
+    secondaryContainer = Color(0xFF463626), onSecondaryContainer = Color(0xFFFFD9A4),
+    onSurfaceVariant = Color(0xFFBFBDB9), outline = Color(0xFF666361))
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT), navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT))
+        setContent {
+            MaterialTheme(colorScheme = colors) {
+                Surface(Modifier.fillMaxSize(), color = colors.background) {
+                    Studio(viewModel())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Studio(model: EditorModel) {
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.open(uri)
+    }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) { uri ->
+        if (uri != null) model.export(uri)
+    }
+    var showExport by remember { mutableStateOf(false) }
+    var original by remember(model.proxy) { mutableStateOf(false) }
+    val frame = model.proxy
+    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("清影 RAW Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (frame != null) Text(model.title, maxLines = 1, style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+            }
+            TextButton(enabled = !model.busy, onClick = { open.launch(arrayOf("*/*")) }) { Text("打开") }
+            if (frame != null) Button(enabled = !model.busy, onClick = { showExport = true }) { Text("导出") }
+        }
+        HorizontalDivider(color = colors.outline.copy(alpha = .35f))
+        if (frame == null) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (model.busy) CircularProgressIndicator(Modifier.size(32.dp))
+                    else {
+                        Text("打开一张 RAW 照片", style = MaterialTheme.typography.headlineSmall)
+                        Spacer(Modifier.height(8.dp))
+                        Text("从文件中选择 Sony ARW", color = colors.onSurfaceVariant)
+                        Spacer(Modifier.height(24.dp))
+                        Button(onClick = { open.launch(arrayOf("*/*")) }) { Text("选择照片") }
+                    }
+                }
+            }
+        } else {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val wide = maxWidth > 650.dp && maxWidth > maxHeight
+                val toolHeight = (maxHeight * .45f).coerceAtMost(310.dp)
+                if (wide) Row(Modifier.fillMaxSize()) {
+                    Photo(frame, if (original) Edits() else model.edits, Modifier.weight(1f).fillMaxHeight())
+                    Tools(model, original, { original = !original }, Modifier.width(345.dp).fillMaxHeight())
+                } else Column(Modifier.fillMaxSize()) {
+                    Photo(frame, if (original) Edits() else model.edits, Modifier.weight(1f).fillMaxWidth())
+                    Tools(model, original, { original = !original }, Modifier.fillMaxWidth().height(toolHeight))
+                }
+            }
+        }
+        if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (model.status.isNotEmpty()) Text(model.status,
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+    if (showExport) AlertDialog(
+        onDismissRequest = { showExport = false },
+        title = { Text("导出 JPEG") },
+        text = {
+            Column {
+                Text(if (model.edits.crop == 0) "RAW 原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
+                Spacer(Modifier.height(14.dp))
+                Text("质量 ${model.quality}%")
+                Slider(model.quality.toFloat(), { model.quality = it.toInt() }, valueRange = 60f..100f)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                showExport = false
+                export.launch(model.title.substringBeforeLast('.') + "-清影.jpg")
+            }) { Text("选择保存位置") }
+        },
+        dismissButton = { TextButton(onClick = { showExport = false }) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val supportsGl = remember(context) {
+        context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion >= 0x30000
+    }
+    var fallback by remember { mutableStateOf(!supportsGl) }
+    Box(modifier.background(canvas)) {
+        if (!fallback) {
+            var surface by remember { mutableStateOf<GpuPreview?>(null) }
+            AndroidView(factory = {
+                GpuPreview(it) { fallback = true }.also { view ->
+                    surface = view
+                }
+            }, update = { it.submit(frame, edits) }, modifier = Modifier.fillMaxSize())
+            DisposableEffect(surface, lifecycle) {
+                val view = surface
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) view?.onResume()
+                    if (event == Lifecycle.Event.ON_PAUSE) view?.onPause()
+                }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer); view?.onPause() }
+            }
+        } else {
+            val bitmap by produceState<Bitmap?>(null, frame, edits) {
+                value = withContext(Dispatchers.Default) {
+                    val rendered = edits.cpuPreview(frame)
+                    val (w, h) = cropSize(frame.width, frame.height, edits.crop)
+                    Bitmap.createBitmap(rendered, (frame.width - w) / 2, (frame.height - h) / 2, w, h)
+                }
+            }
+            bitmap?.let { Image(it.asImageBitmap(), "RAW 预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, modifier: Modifier) {
+    var page by remember { mutableIntStateOf(0) }
+    val e = model.edits
+    fun commit(edits: Edits) {
+        model.update(edits)
+        model.finishEdit()
+    }
+    Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            listOf("光线", "白平衡", "裁剪").forEachIndexed { index, label ->
+                FilterChip(page == index, { model.finishEdit(); page = index }, label = { Text(label) })
+                Spacer(Modifier.width(6.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            TextButton(enabled = !model.busy, onClick = compare) { Text(if (original) "显示编辑" else "原图") }
+        }
+        HorizontalDivider(color = colors.outline.copy(alpha = .35f))
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            when (page) {
+                0 -> {
+                    EditSlider("曝光", e.ev, -4f..4f, !model.busy, " EV", { model.update(e.copy(ev = it)) }, model::finishEdit)
+                    EditSlider("对比度", e.contrast, -1f..1f, !model.busy, "", { model.update(e.copy(contrast = it)) }, model::finishEdit)
+                    EditSlider("阴影", e.shadows, -1f..1f, !model.busy, "", { model.update(e.copy(shadows = it)) }, model::finishEdit)
+                    EditSlider("高光", e.highlights, -1f..1f, !model.busy, "", { model.update(e.copy(highlights = it)) }, model::finishEdit)
+                }
+                1 -> {
+                    EditSlider("暖冷", e.warmth, -1f..1f, !model.busy, "", { model.update(e.copy(warmth = it)) }, model::finishEdit)
+                    EditSlider("色调", e.tint, -1f..1f, !model.busy, "", { model.update(e.copy(tint = it)) }, model::finishEdit)
+                    model.proxy?.let { Text("${it.camera} · ISO ${it.iso.toInt()}",
+                        Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall) }
+                }
+                else -> Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("原始", "1:1", "4:5", "16:9").forEachIndexed { index, name ->
+                        FilterChip(e.crop == index, { commit(e.copy(crop = index)) },
+                            label = { Text(name) }, enabled = !model.busy)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = model::undo, enabled = model.canUndo && !model.busy) { Text("撤销") }
+            TextButton(onClick = model::redo, enabled = model.canRedo && !model.busy) { Text("重做") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { commit(Edits()) }, enabled = !model.busy && e != Edits()) { Text("重置") }
+        }
+    }
+}
+
+@Composable
+private fun EditSlider(label: String, current: Float, range: ClosedFloatingPointRange<Float>,
+                       enabled: Boolean, unit: String, update: (Float) -> Unit, finish: () -> Unit) {
+    var input by remember { mutableStateOf<String?>(null) }
+    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(63.dp), style = MaterialTheme.typography.bodyMedium)
+        Slider(current, update, Modifier.weight(1f), enabled = enabled, valueRange = range, onValueChangeFinished = finish)
+        TextButton(onClick = { input = current.decimals() }, enabled = enabled,
+            modifier = Modifier.width(91.dp)) { Text(current.decimals() + unit, maxLines = 1) }
+    }
+    val text = input
+    if (text != null) {
+        val number = text.replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() && it in range }
+        AlertDialog(onDismissRequest = { input = null }, title = { Text(label) },
+            text = { OutlinedTextField(text, { input = it }, singleLine = true,
+                supportingText = { Text("${range.start} ～ ${range.endInclusive}$unit") }) },
+            confirmButton = {
+                TextButton(enabled = number != null, onClick = {
+                    if (number != null) { update(number); finish(); input = null }
+                }) { Text("应用") }
+            },
+            dismissButton = { TextButton(onClick = { input = null }) { Text("取消") } })
+    }
+}
