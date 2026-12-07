@@ -59,8 +59,8 @@ data class Pros(
         })
     }
 
-    internal fun renderPayload(): FloatArray? {
-        if (this == Pros()) return null
+    internal fun renderPayload(force: Boolean = false): FloatArray? {
+        if (!force && this == Pros()) return null
         val n = Control.entries.size
         val start = n + 44 + 5 * 256
         return FloatArray(start + 8 + (lut?.samples?.size ?: 0)).also { packet ->

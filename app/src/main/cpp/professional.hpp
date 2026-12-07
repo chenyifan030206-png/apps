@@ -73,6 +73,7 @@ class Processor {
 public:
     explicit Processor(const std::vector<float>& data) : data_(data) {
         if (data_.size() < packet_size) { data_.clear(); return; }
+        enabled_ = data_.size()>=packet_size+8 && data_[packet_size]>=2.f && data_[packet_size+1]>0.f;
         color_ = val(Saturation) || val(Vibrance) || val(Mono) || val(PointSat) || val(PointShift) || val(PointLight);
         for (int i = hsl_begin; i < curve_begin; ++i) {
             if (i >= wheel_begin && i < mono_begin && (i - wheel_begin) % 3 == 0) continue;
@@ -80,11 +81,18 @@ public:
         }
         for (int c=0; c<5; ++c)
             for (int i=0; i<256; ++i) changed_curve_[c] |= std::abs(data_[curve_begin+c*256+i]-i/255.f)>1e-6f;
+        for(bool curve:changed_curve_) enabled_|=curve;
         tone_ = val(Whites) || val(Blacks) || val(Compression) || val(ToneShadows) || val(ToneDarks) ||
             val(ToneLights) || val(ToneHighlights) || changed_curve_[0] || changed_curve_[1] ||
             changed_curve_[2] || changed_curve_[3] || changed_curve_[4];
+        enabled_ |= color_ || tone_ || val(Texture) || val(Clarity) || val(Dehaze) || val(Vignette) ||
+            val(Grain) || val(SoftLight) || val(Bloom) || val(Halation) || val(Fade) || val(SoftFocus) ||
+            val(Sharpen) || val(Denoise) || val(ChromaNoise);
     }
-    bool active() const { return !data_.empty(); }
+    bool active() const {
+        if (data_.empty()) return false;
+        return enabled_;
+    }
 
     template<class Sample>
     Rgb apply(Rgb p, int x, int y, int w, int h, float u, float v, Sample sample) const {
@@ -174,6 +182,7 @@ public:
     }
 private:
     std::vector<float> data_;
+    bool enabled_=false;
     bool color_{}, tone_{};
     std::array<bool,5> changed_curve_{};
     static constexpr int offsets_[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};

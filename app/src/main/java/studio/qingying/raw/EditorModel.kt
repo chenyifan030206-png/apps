@@ -21,6 +21,7 @@ import java.util.UUID
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import kotlin.math.*
 
 data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camera: String, val iso: Float,
                  val alpha: FloatArray? = null, val sceneReferred: Boolean = true)
@@ -29,7 +30,9 @@ data class Edits(
     val ev: Float = 0f, val warmth: Float = 0f, val tint: Float = 0f,
     val contrast: Float = 0f, val shadows: Float = 0f, val highlights: Float = 0f,
     val crop: Int = 0,
-    val pro: Pros = Pros()
+    val pro: Pros = Pros(),
+    val geometry: Geometry = Geometry(),
+    val masks: List<MaskLayer> = emptyList()
 ) {
     fun json() = JSONObject().apply {
         put("version", 2)
@@ -41,6 +44,8 @@ data class Edits(
         put("highlights", highlights.toDouble())
         put("crop", crop)
         if (pro != Pros()) put("pro", pro.json())
+        if (geometry != Geometry()) put("geometry", geometry.json())
+        if (masks.isNotEmpty()) put("masks", JSONArray(masks.map { it.json() }))
     }
 
     companion object {
@@ -52,9 +57,12 @@ data class Edits(
                 require(value.isFinite() && value in range)
                 return value
             }
+            val layers = json.optJSONArray("masks") ?: JSONArray()
             return Edits(value("ev", -5f..5f), value("warmth", -1f..1f), value("tint", -1f..1f),
                 value("contrast", -1f..1f), value("shadows", -1f..1f), value("highlights", -1f..1f),
-                json.getInt("crop").also { require(it in 0..3) }, Pros.read(json.optJSONObject("pro")))
+                json.getInt("crop").also { require(it in 0..3) }, Pros.read(json.optJSONObject("pro")),
+                Geometry.read(json.optJSONArray("geometry")),
+                List(minOf(layers.length(), 24)) { MaskLayer.read(layers.getJSONObject(it)) })
         }
     }
 }
@@ -87,6 +95,15 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val undoStack = ArrayDeque<Edits>()
     private val redoStack = ArrayDeque<Edits>()
     private var gestureStart: Edits? = null
+    var selectedMask by mutableStateOf<String?>(null)
+    var overlayMask by mutableStateOf<String?>(null)
+    var photoTool by mutableStateOf<PhotoTool?>(null)
+    private var shapeTarget = 0
+    private var repairTarget by mutableStateOf<CurvePoint?>(null)
+    val photoHint: String? get() = when {
+        repairTarget != null -> "点选取样位置"
+        else -> photoTool?.label
+    }
 
     var proxy by mutableStateOf<Proxy?>(null)
         private set
@@ -168,6 +185,10 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 edits = store.getString(uri.toString(), null)
                     ?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
                 versions = readVersions(uri)
+                selectedMask = null
+                overlayMask = null
+                photoTool = null
+                repairTarget = null
                 previewOverride = null
                 undoStack.clear()
                 redoStack.clear()
@@ -183,6 +204,128 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 staged?.delete()
                 busy = false
             }
+        }
+    }
+
+    fun changeMask(id: String, f: (MaskLayer) -> MaskLayer) {
+        update(edits.copy(masks=edits.masks.map { if(it.id==id) f(it) else it }))
+    }
+
+    fun changeShape(id: String,index: Int,f: (MaskShape) -> MaskShape) {
+        changeMask(id) { layer ->
+            layer.copy(shapes=layer.shapes.mapIndexed { i,s -> if(i==index) f(s) else s })
+        }
+    }
+
+    fun addMask(type: ShapeType) {
+        if(edits.masks.size>=24) return
+        val layer=MaskLayer(name=type.title+" "+(edits.masks.size+1),shapes=listOf(defaultShape(type)))
+        update(edits.copy(masks=edits.masks+layer))
+        finishEdit()
+        selectedMask=layer.id
+        if(type.ordinal<ShapeType.Clone.ordinal) overlayMask=layer.id
+        toolFor(type)?.let { selectPhotoTool(it,layer.id,0) }
+    }
+
+    fun addShape(id: String,type:ShapeType) {
+        val layer=edits.masks.find { it.id==id } ?: return
+        if(layer.shapes.size>=24) return
+        changeMask(id) { it.copy(shapes=it.shapes+defaultShape(type)) }
+        finishEdit()
+        toolFor(type)?.let { selectPhotoTool(it,id,layer.shapes.size) }
+    }
+
+    private fun defaultShape(type:ShapeType)=when(type) {
+        ShapeType.Brush -> MaskShape(type,a=.05f)
+        ShapeType.Luminance -> MaskShape(type,a=.25f,b=.75f)
+        ShapeType.Color -> MaskShape(type,a=.16f,b=.23f)
+        else -> MaskShape(type)
+    }
+
+    fun duplicateMask(id:String) {
+        val layer=edits.masks.find { it.id==id } ?: return
+        if(edits.masks.size>=24) return
+        val copy=layer.copy(id=UUID.randomUUID().toString(),name=(layer.name+" 副本").take(60))
+        update(edits.copy(masks=edits.masks+copy))
+        finishEdit()
+        selectedMask=copy.id
+    }
+
+    fun deleteMask(id:String) {
+        update(edits.copy(masks=edits.masks.filterNot { it.id==id }))
+        finishEdit()
+        if(overlayMask==id) overlayMask=null
+        if(selectedMask==id) { selectedMask=null; photoTool=null; repairTarget=null }
+    }
+
+    fun selectPhotoTool(tool:PhotoTool,id:String?=null,shape:Int=0) {
+        repairTarget=null
+        if(id!=null) selectedMask=id
+        shapeTarget=shape
+        photoTool=tool
+    }
+
+    fun applyPhotoGesture(points: List<CurvePoint>) {
+        val frame=proxy ?: return
+        if(points.isEmpty()) return
+        val mapped=points.map {
+            edits.geometry.sourcePoint(it.x,it.y,frame.width,frame.height,edits.crop).let { p ->
+                CurvePoint(p.x.coerceIn(0f,1f),p.y.coerceIn(0f,1f))
+            }
+        }
+        val first=mapped.first()
+        when(photoTool) {
+            PhotoTool.MaskBrush,PhotoTool.MaskPolygon -> {
+                val id=selectedMask ?: return
+                val decimated=if(mapped.size<=160)mapped else List(160){mapped[it*mapped.lastIndex/159]}
+                changeShape(id,shapeTarget) { it.copy(points=decimated) }
+            }
+            PhotoTool.RepairClone,PhotoTool.RepairHeal -> {
+                val id=selectedMask ?: return
+                val target=repairTarget
+                if(target==null){repairTarget=first;return}
+                changeShape(id,shapeTarget) { it.copy(a=target.x,b=target.y,c=first.x,d=first.y,
+                    points=it.points.ifEmpty { listOf(CurvePoint(.04f,0f)) }) }
+            }
+            PhotoTool.WhiteBalance,PhotoTool.PointColor -> sampleColor(frame,first)
+            null -> return
+        }
+        photoTool=null
+        repairTarget=null
+        finishEdit()
+    }
+
+    private fun sampleColor(frame:Proxy,point:CurvePoint) {
+        val x=(point.x*frame.width).toInt().coerceIn(0,frame.width-1)
+        val y=(point.y*frame.height).toInt().coerceIn(0,frame.height-1)
+        val samples=FloatArray(3)
+        for(dy in -2..2) for(dx in -2..2) {
+            val i=((y+dy).coerceIn(0,frame.height-1)*frame.width+(x+dx).coerceIn(0,frame.width-1))*3
+            for(c in 0..2) samples[c]+=frame.rgb[i+c]/25f
+        }
+        val wb=photoTool==PhotoTool.WhiteBalance
+        val value=NativeRaw.renderCpu(samples,if(wb)0f else edits.ev,if(wb)0f else edits.warmth,if(wb)0f else edits.tint,
+            0f,0f,0f,null,frame.sceneReferred)[0]
+        fun linear(shift:Int):Float {
+            val s=((value shr shift) and 255)/255f
+            return if(s<.04045f) s/12.92f else ((s+.055f)/1.055f).pow(2.4f)
+        }
+        val r=linear(16); val g=linear(8); val b=linear(0)
+        if(wb) {
+            if(maxOf(r,g,b)>.93f || minOf(r,g,b)<.008f) { status="请选择保留纹理的中性区域"; return }
+            val warmth=(ln(b/r)*.55f).coerceIn(-1f,1f)
+            val tint=(ln(g/sqrt(r*b))*.82f).coerceIn(-1f,1f)
+            update(edits.copy(warmth=warmth,tint=tint))
+            status=""
+        } else {
+            val l=cbrt(.41222147*r+.53633254*g+.05144599*b).toFloat()
+            val m=cbrt(.21190350*r+.68069955*g+.10739696*b).toFloat()
+            val s=cbrt(.08830246*r+.28171884*g+.62997870*b).toFloat()
+            val a=1.9779985f*l-2.4285922f*m+.4505937f*s
+            val q=.025904f*l+.78277177f*m-.80867577f*s
+            val deg=((atan2(q,a)*180f/PI.toFloat()+360f)%360f)
+            val L=.21045426f*l+.79361779f*m-.00407205f*s
+            update(edits.copy(pro=edits.pro.set(Control.PointHue,deg).set(Control.PointChroma,hypot(a,q)*3f).set(Control.PointLuma,L)))
         }
     }
 
@@ -376,9 +519,9 @@ internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
     return Bitmap.createBitmap(pixels, proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
 }
 
-internal fun Edits.professionalPreview(proxy: Proxy): Bitmap {
+internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, pro.renderPayload())
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay))
     return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 

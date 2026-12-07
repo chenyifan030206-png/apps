@@ -14,7 +14,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -106,10 +108,10 @@ private fun Studio(model: EditorModel) {
                 val wide = maxWidth > 650.dp && maxWidth > maxHeight
                 val toolHeight = (maxHeight * .45f).coerceAtMost(310.dp)
                 if (wide) Row(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), Modifier.weight(1f).fillMaxHeight())
+                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), model, original, Modifier.weight(1f).fillMaxHeight())
                     Tools(model, original, { original = !original }, Modifier.width(345.dp).fillMaxHeight())
                 } else Column(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), Modifier.weight(1f).fillMaxWidth())
+                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), model, original, Modifier.weight(1f).fillMaxWidth())
                     Tools(model, original, { original = !original }, Modifier.fillMaxWidth().height(toolHeight))
                 }
             }
@@ -124,7 +126,7 @@ private fun Studio(model: EditorModel) {
         title = { Text("导出照片") },
         text = {
             Column {
-                Text(if (model.edits.crop == 0) "原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
+                Text(if (model.edits.crop == 0 && model.edits.geometry == Geometry()) "原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (format in ExportFormat.entries) {
                         FilterChip(model.exportFormat == format, { model.exportFormat = format },
@@ -154,15 +156,17 @@ private fun Studio(model: EditorModel) {
 }
 
 @Composable
-private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
+private fun Photo(frame: Proxy, edits: Edits, model: EditorModel, original: Boolean, modifier: Modifier) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val supportsGl = remember(context) {
         context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion >= 0x30000
     }
     var fallback by remember { mutableStateOf(!supportsGl) }
+    val overlay=if(original) -1 else edits.masks.indexOfFirst { it.id==model.overlayMask }
+    val cpu=edits.pro!=Pros() || edits.geometry!=Geometry() || edits.masks.isNotEmpty()
     Box(modifier.background(canvas)) {
-        if (!fallback && edits.pro == Pros()) {
+        if (!fallback && !cpu) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
                 GpuPreview(it) { fallback = true }.also { view ->
@@ -179,9 +183,9 @@ private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
                 onDispose { lifecycle.removeObserver(observer); view?.onPause() }
             }
         } else {
-            val bitmap by produceState<Bitmap?>(null, frame, edits) {
+            val bitmap by produceState<Bitmap?>(null, frame, edits, overlay) {
                 value = withContext(Dispatchers.Default) {
-                    if (edits.pro != Pros()) edits.professionalPreview(frame) else {
+                    if (cpu) edits.professionalPreview(frame,overlay) else {
                         val rendered = edits.cpuPreview(frame)
                         val (w,h) = cropSize(frame.width,frame.height,edits.crop)
                         Bitmap.createBitmap(rendered, (frame.width-w)/2,(frame.height-h)/2,w,h)
@@ -189,6 +193,37 @@ private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
                 }
             }
             bitmap?.let { Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        }
+        val tool=model.photoTool
+        if(!original && tool!=null) {
+            Box(Modifier.fillMaxSize().pointerInput(frame,edits.geometry,edits.crop,tool) {
+                awaitEachGesture {
+                    val down=awaitFirstDown(requireUnconsumed=false)
+                    val bounds=edits.geometry.nativeCrop(frame.width,frame.height,edits.crop)
+                    val rotated=edits.geometry.turns%2==1
+                    val photoW=bounds[if(rotated)3 else 2]
+                    val photoH=bounds[if(rotated)2 else 3]
+                    val scale=minOf(size.width.toFloat()/photoW,size.height.toFloat()/photoH)
+                    val w=photoW*scale; val h=photoH*scale
+                    val left=(size.width-w)*.5f; val top=(size.height-h)*.5f
+                    fun map(p:Offset)=CurvePoint(((p.x-left)/w).coerceIn(0f,1f),((p.y-top)/h).coerceIn(0f,1f))
+                    if(down.position.x !in left..(left+w) || down.position.y !in top..(top+h)) return@awaitEachGesture
+                    val points=mutableListOf(map(down.position))
+                    down.consume()
+                    if(tool==PhotoTool.MaskBrush || tool==PhotoTool.MaskPolygon) {
+                        do {
+                            val moved=awaitPointerEvent().changes.firstOrNull { it.id==down.id } ?: break
+                            if(points.size<4096) points.add(map(moved.position))
+                            moved.consume()
+                        } while(moved.pressed)
+                    }
+                    model.applyPhotoGesture(points)
+                }
+            }) {
+                val hint=model.photoHint
+                if(hint!=null) Text(hint, Modifier.align(Alignment.BottomCenter).padding(8.dp)
+                    .background(panel).padding(horizontal=12.dp,vertical=6.dp),style=MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }
@@ -204,8 +239,8 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
     }
     Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "裁剪",7 to "版本").forEach { (index,label) ->
-                FilterChip(page == index, { model.finishEdit(); model.preview(null); page = index }, label = { Text(label) })
+            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "几何",8 to "蒙版",9 to "修复",7 to "版本").forEach { (index,label) ->
+                FilterChip(page == index, { model.finishEdit(); model.preview(null); model.photoTool=null; if(index!=8) model.overlayMask=null; page = index }, label = { Text(label) })
                 Spacer(Modifier.width(6.dp))
             }
             Spacer(Modifier.width(8.dp))
@@ -217,6 +252,8 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                 0 -> SmartPanel(model)
                 6 -> PresetPanel(model)
                 7 -> VersionPanel(model)
+                8 -> LocalPanel(model,false)
+                9 -> LocalPanel(model,true)
                 1 -> {
                     var sub by remember { mutableIntStateOf(0) }
                     Options(listOf("基础光线","曲线","高级影调"),sub){sub=it}
@@ -246,13 +283,17 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                                     commit(model.edits.copy(warmth=auto.warmth,tint=auto.tint))
                                 } }) { Text("自动白平衡") }
                                 TextButton(onClick={commit(model.edits.copy(warmth=0f,tint=0f))}) { Text("拍摄时白平衡") }
+                                TextButton(onClick={model.selectPhotoTool(PhotoTool.WhiteBalance)}) { Text("白平衡取样") }
                             }
                             ControlList(model,listOf(Control.Vibrance,Control.Saturation))
                             model.proxy?.let { Text(if (it.camera.isBlank()) model.inputFormat else "${it.camera} · ISO ${it.iso.toInt()}",
                                 Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
                         }
                         1 -> MixerPanel(model,false)
-                        2 -> ControlList(model,listOf(Control.PointHue,Control.PointChroma,Control.PointLuma,Control.PointWidth,Control.PointSoft,Control.PointShift,Control.PointSat,Control.PointLight,Control.PointExclude))
+                        2 -> {
+                            TextButton(onClick={model.selectPhotoTool(PhotoTool.PointColor)}) { Text("从照片取色") }
+                            ControlList(model,listOf(Control.PointHue,Control.PointChroma,Control.PointLuma,Control.PointWidth,Control.PointSoft,Control.PointShift,Control.PointSat,Control.PointLight,Control.PointExclude))
+                        }
                         3 -> GradePanel(model)
                         4 -> MixerPanel(model,true)
                     }
@@ -262,13 +303,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                     Control.GrainShadow,Control.GrainMid,Control.GrainLight,Control.GrainSeed,Control.SoftLight,Control.Bloom,Control.Halation,Control.Fade,Control.SoftFocus))
                 4 -> ControlList(model,listOf(Control.Sharpen,Control.Radius,Control.Detail,Control.SharpenMask,Control.EdgeProtection,
                     Control.Denoise,Control.NoiseDetail,Control.NoiseContrast,Control.ChromaNoise,Control.ChromaDetail,Control.ChromaSmooth))
-                5 -> Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("原始", "1:1", "4:5", "16:9").forEachIndexed { index, name ->
-                        FilterChip(e.crop == index, { commit(e.copy(crop = index)) },
-                            label = { Text(name) }, enabled = !model.busy)
-                    }
-                }
+                5 -> GeometryPanel(model)
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

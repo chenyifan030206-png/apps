@@ -4,7 +4,7 @@
 #include <png.h>
 #include <setjmp.h>
 #include "raster.hpp"
-#include "professional.hpp"
+#include "local_edits.hpp"
 
 namespace rawstudio {
 struct Crop { int x, y, w, h; };
@@ -26,14 +26,33 @@ inline Rgb preview_over_white(Rgb color, float alpha) {
     return color;
 }
 
+inline Crop custom_crop(Crop base,const local_edits::Edits& local) {
+    const auto& g=local.g;
+    const int left=std::clamp(int(std::lround(g[4]*base.w)),0,base.w-1);
+    const int top=std::clamp(int(std::lround(g[5]*base.h)),0,base.h-1);
+    const int right=std::clamp(int(std::lround(g[6]*base.w)),left+1,base.w);
+    const int bottom=std::clamp(int(std::lround(g[7]*base.h)),top+1,base.h);
+    return {base.x+left,base.y+top,right-left,bottom-top};
+}
+
+inline Crop rotate_bounds(Crop source,int turns) {
+    return {0,0,turns%2?source.h:source.w,turns%2?source.w:source.h};
+}
+
 template<class Frame>
 class OutputImage {
 public:
     OutputImage(const Frame& frame, const Parameters& edits)
         : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
-          crop(centered_crop(frame.width, frame.height, edits.crop)), alpha(frame.has_alpha) {}
+          local_(edits.pro), source_(custom_crop(centered_crop(frame.width, frame.height, edits.crop),local_)),
+          crop(rotate_bounds(source_,local_.turns())), alpha(frame.has_alpha) {}
     Pixel pixel(int x, int y) const {
-        const int sx = crop.x + x, sy = crop.y + y;
+        const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
+        const auto mapped=local_.transform()?local_.source(u,v,source_.w,source_.h):
+            std::array<float,2>{float(x),float(y)};
+        const float fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
+        const float fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
+        const int sx=int(fx), sy=int(fy);
         const auto transform = [&](int ix, int iy) {
             auto p = frame_.pixel(ix, iy);
             p.rgb = display_linear(multiply(matrix_, p.rgb), edits_.contrast, edits_.shadows,
@@ -41,11 +60,27 @@ public:
             return p;
         };
         auto p = transform(sx, sy);
+        if (local_.transform()) {
+            const int nx=std::min(sx+1,frame_.width-1), ny=std::min(sy+1,frame_.height-1);
+            const auto tx=transform(nx,sy), ty=transform(sx,ny), txy=transform(nx,ny);
+            const float a=fx-sx,b=fy-sy;
+            const auto blend=[&](float p0,float px,float py,float pxy) {
+                return professional::mix(professional::mix(p0,px,a),professional::mix(py,pxy,a),b);
+            };
+            for(int c=0;c<3;++c) {
+                const float premultiplied=blend(p.rgb[c]*p.alpha,tx.rgb[c]*tx.alpha,ty.rgb[c]*ty.alpha,txy.rgb[c]*txy.alpha);
+                const float opacity=blend(p.alpha,tx.alpha,ty.alpha,txy.alpha);
+                p.rgb[c]=opacity>0.f?premultiplied/opacity:0.f;
+            }
+            p.alpha=blend(p.alpha,tx.alpha,ty.alpha,txy.alpha);
+        }
+        const auto original=p.rgb;
+        const auto sample=[&](int ix,int iy){return transform(ix,iy).rgb;};
         if (processor_.active()) {
             p.rgb = processor_.apply(p.rgb, sx, sy, frame_.width, frame_.height,
-                (x+.5f)/crop.w, (y+.5f)/crop.h,
-                [&](int ix,int iy){ return transform(ix,iy).rgb; });
+                u,v,sample);
         }
+        p.rgb=local_.adjust(p.rgb,original,int(std::round(fx)),int(std::round(fy)),frame_.width,frame_.height,sample);
         return p;
     }
 private:
@@ -53,6 +88,8 @@ private:
     Parameters edits_;
     Matrix matrix_;
     professional::Processor processor_;
+    local_edits::Edits local_;
+    const Crop source_;
 public:
     const Crop crop;
     const bool alpha;

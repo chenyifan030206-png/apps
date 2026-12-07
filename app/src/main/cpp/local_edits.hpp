@@ -1,0 +1,218 @@
+#pragma once
+#include "professional.hpp"
+
+namespace rawstudio::local_edits {
+using professional::mix;
+using professional::smooth;
+using professional::unit;
+constexpr int controls = 14;
+
+struct Shape {
+    int type, operation;
+    float a, b, c, d, feather;
+    std::vector<std::array<float, 2>> points;
+
+    float weight(float x, float y, const Rgb& rgb, float expansion) const {
+        const float f = std::max(.001f, unit(feather));
+        if (type == 0) {
+            const float dx = (x-a)/std::max(.005f,c+expansion);
+            const float dy = (y-b)/std::max(.005f,d+expansion);
+            return 1.f - smooth(1.f-f,1.f,std::hypot(dx,dy));
+        }
+        if (type == 1) {
+            const float length = std::max(.005f,std::hypot(c-a,d-b));
+            return 1.f - smooth(-f*.1f,length+f*.1f,((x-a)*(c-a)+(y-b)*(d-b))/length-expansion);
+        }
+        if (type == 2) {
+            const float l = encode_srgb(professional::luminance(rgb));
+            return smooth(a-f*.2f-expansion,a+ .001f-expansion,l) *
+                   (1.f-smooth(b+expansion,b+f*.2f+expansion,l));
+        }
+        if (type == 3) {
+            const auto lab = professional::to_lab(professional::gamut(rgb));
+            const float chroma = std::hypot(lab[1],lab[2]);
+            const float angle = std::atan2(lab[2],lab[1])*57.29578f;
+            const float distance = std::abs(std::remainder(angle-a*360.f,360.f));
+            const float radius = std::max(1.f,(b+expansion)*180.f);
+            return smooth(.003f,.045f,chroma)*(1.f-smooth(radius*(1.f-f),radius,distance));
+        }
+        if (type == 4 || type == 5) {
+            if (points.empty()) return 0.f;
+            const bool polygon = type == 5 && points.size() >= 3;
+            const float edge = std::max(.002f, a+expansion);
+            float nearest = polygon ? 2.f : edge;
+            bool inside = false;
+            auto last = polygon ? points.back() : points.front();
+            for (const auto& p : points) {
+                const float dx=p[0]-last[0], dy=p[1]-last[1];
+                if (polygon && ((last[1]>y)!=(p[1]>y)) && x<last[0]+dx*(y-last[1])/dy) inside=!inside;
+                if (polygon || (x>=std::min(p[0],last[0])-edge && x<=std::max(p[0],last[0])+edge &&
+                                y>=std::min(p[1],last[1])-edge && y<=std::max(p[1],last[1])+edge)) {
+                    const float t=unit(((x-last[0])*dx+(y-last[1])*dy)/std::max(1.e-10f,dx*dx+dy*dy));
+                    nearest=std::min(nearest,std::hypot(x-last[0]-dx*t,y-last[1]-dy*t));
+                }
+                last=p;
+            }
+            if (polygon) return smooth(-f*.09f,f*.09f,(inside?nearest:-nearest)+expansion);
+            return 1.f-smooth(edge*(1.f-f),edge,nearest);
+        }
+        return 0.f;
+    }
+};
+
+struct Layer {
+    bool visible, inverted;
+    float opacity, expansion;
+    std::array<float, controls> values;
+    std::vector<Shape> shapes;
+
+    float weight(float x,float y,const Rgb& rgb) const {
+        float w=0.f;
+        for (const auto& shape:shapes) {
+            const float s=shape.weight(x,y,rgb,expansion);
+            if(shape.operation==0) w=std::max(w,s);
+            else if(shape.operation==1) w*=1.f-s;
+            else w*=s;
+        }
+        return (inverted?1.f-w:w)*opacity;
+    }
+};
+
+class Edits {
+public:
+    explicit Edits(const std::vector<float>& packet) {
+        if (packet.size()<professional::packet_size+8) return;
+        const float dimension=packet[professional::packet_size];
+        if (!(dimension>=0.f && dimension<=33.f)) return;
+        const auto n=static_cast<size_t>(dimension);
+        size_t idx=professional::packet_size+8+n*n*n*3;
+        if (idx+13>packet.size()) return;
+        auto next=[&] { return packet[idx++]; };
+        for (auto& v:g) v=next();
+        const float selection=next(), count=next();
+        if (!(selection>=-1 && selection<24 && count>=0 && count<=24)) return;
+        overlay=int(selection);
+        for (int i=0; i<int(count) && idx+19<=packet.size(); ++i) {
+            Layer layer{};
+            layer.visible=next()>.5f; layer.inverted=next()>.5f;
+            layer.opacity=unit(next()); layer.expansion=next();
+            for(auto& val:layer.values) val=next();
+            const float shapes=next();
+            if (!(shapes>=0 && shapes<=24)) return;
+            for(int j=0;j<int(shapes);++j) {
+                if(idx+8>packet.size()) return;
+                const float kind=next(), operation=next();
+                if (!(kind>=0 && kind<=7 && operation>=0 && operation<=2)) return;
+                Shape s{int(kind),int(operation),next(),next(),next(),next(),next(),{}};
+                const float points=next();
+                if (!(points>=0 && points<=160) || idx+2*size_t(points)>packet.size()) return;
+                for (int p=0;p<int(points);++p) s.points.push_back({next(),next()});
+                layer.shapes.push_back(std::move(s));
+            }
+            layers.push_back(std::move(layer));
+        }
+    }
+
+    std::array<float,11> g{0.f,0.f,0.f,0.f,0.f,0.f,1.f,1.f,0.f,0.f,0.f};
+    int overlay=-1;
+    bool has_layers() const { return !layers.empty(); }
+    int turns() const { return int(g[1])&3; }
+    bool transform() const { return g[0]!=0.f || turns() || g[2] || g[3] || g[8] || g[9] || g[10]; }
+
+    std::array<float,2> source(float u,float v,float w,float h) const {
+        const int t=turns();
+        const float ow=t%2?h:w, oh=t%2?w:h;
+        const float xx=u-.5f, yy=v-.5f;
+        const float a=g[0]*.01745329252f, ca=std::cos(a), sa=std::sin(a);
+        const float zoom=1.f+std::abs(g[8])*.38f+std::abs(g[9])*.38f+std::max(0.f,g[10])*.45f;
+        const float radial=1.f+g[10]*(xx*xx+yy*yy)*1.6f;
+        const float plane=std::max(.4f,1.f+g[8]*xx*.6f+g[9]*yy*.6f);
+        const float z=std::max(std::abs(ca)+std::abs(sa)*oh/ow,std::abs(ca)+std::abs(sa)*ow/oh)*zoom*plane;
+        const float x=(ca*xx*ow+sa*yy*oh)*radial/z, y=(-sa*xx*ow+ca*yy*oh)*radial/z;
+        const float rx=t==1?y:t==2?-x:t==3?-y:x, ry=t==1?-x:t==2?-y:t==3?x:y;
+        return { w*.5f+(g[2]>.5f?-rx:rx)-.5f, h*.5f+(g[3]>.5f?-ry:ry)-.5f };
+    }
+
+    template<class Sample>
+    Rgb adjust(Rgb result,const Rgb& original,int x,int y,int w,int h,const Sample& sample) const {
+        const float u=(x+.5f)/w,v=(y+.5f)/h;
+        for(size_t index=0;index<layers.size();++index) {
+            const auto& layer=layers[index];
+            if(!layer.visible) continue;
+            for(const auto& shape:layer.shapes) {
+                if(shape.type<6 || shape.points.empty()) continue;
+                const float radius=std::max(.003f,shape.points.front()[0]);
+                const float distance=std::hypot(u-shape.a,v-shape.b);
+                if(distance>=radius) continue;
+                const float weight=(1.f-smooth(radius*(1.f-unit(shape.feather)),radius,distance))*layer.opacity;
+                const int sx=std::clamp(int(x+(shape.c-shape.a)*w),0,w-1);
+                const int sy=std::clamp(int(y+(shape.d-shape.b)*h),0,h-1);
+                auto color=sample(sx,sy);
+                if (shape.type==7) {
+                    const int offset=std::max(1,int(radius*w*.85f));
+                    const auto src=sample(std::clamp(sx+offset,0,w-1),sy);
+                    const auto dst=sample(std::clamp(x+offset,0,w-1),y);
+                    for(int c=0;c<3;++c) color[c]+=.65f*(dst[c]-src[c]);
+                }
+                for (int c=0;c<3;++c) result[c]=mix(result[c],color[c],weight);
+            }
+            const float weight=layer.weight(u,v,original);
+            if(weight<=0.f) continue;
+            if(std::none_of(layer.values.begin(),layer.values.end(),[](float f){return f!=0.f;})) {
+                if(int(index)==overlay) result=professional::mix(result,Rgb{1.f,0.f,0.f},weight*.48f);
+                continue;
+            }
+            auto p=result;
+            const auto& a=layer.values;
+            const float l=professional::luminance(p);
+            const float level=l*std::exp2(a[0]) + a[1]*(l-.18f)*.35f +
+                a[2]*smooth(.33f,.9f,l)*.22f + a[3]*(1.f-smooth(.02f,.45f,l))*.12f;
+            professional::set_luma(p,l,std::max(0.f,level));
+            p[0]*=std::exp2(a[4]*.45f+a[5]*.16f);
+            p[1]*=std::exp2(-a[5]*.24f);
+            p[2]*=std::exp2(-a[4]*.48f+a[5]*.16f);
+            const float y0=professional::luminance(p);
+            for(float& c:p) c=y0+(c-y0)*(1.f+a[6]);
+            if(a[7] || a[8] || a[10] || a[11] || a[12]) {
+                const auto around=[&](int step, float tolerance) {
+                    Rgb avg=original;
+                    float sum=1.f;
+                    const std::array<std::array<int,2>,4> offsets={{{-step,0},{step,0},{0,-step},{0,step}}};
+                    const float target=professional::luminance(original);
+                    for (const auto& d:offsets) {
+                        const auto q=sample(std::clamp(x+d[0],0,w-1),std::clamp(y+d[1],0,h-1));
+                        const float k=std::max(0.f,1.f-std::abs(professional::luminance(q)-target)/tolerance);
+                        for(int c=0;c<3;++c) avg[c]+=q[c]*k;
+                        sum+=k;
+                    }
+                    for(float& c:avg) c/=sum;
+                    return avg;
+                };
+                const int scale=std::max(1,int(std::min(w,h)/1400.f+.5f));
+                const auto fine=around(scale,.17f), medium=around(scale*3,.24f), coarse=around(scale*9,.30f);
+                for(int c=0;c<3;++c) p[c]+=a[7]*(fine[c]-medium[c])+a[8]*(original[c]-coarse[c])*.55f+
+                    a[10]*(original[c]-fine[c])*.85f+a[11]*(fine[c]-original[c])*.68f+a[12]*(medium[c]-original[c])*.65f;
+            }
+            const float dark=std::min({p[0],p[1],p[2]});
+            for(float& c:p) c=(c-a[9]*std::max(0.f,dark)*.5f)*(1.f+.11f*a[9]);
+            if (a[13]) {
+                auto lab=professional::to_lab(professional::gamut(p));
+                const float theta=a[13]*.55f, q=lab[1];
+                lab[1]=q*std::cos(theta)-lab[2]*std::sin(theta);
+                lab[2]=q*std::sin(theta)+lab[2]*std::cos(theta);
+                p=professional::from_lab(lab);
+            }
+            p=professional::gamut(p);
+            for(int c=0;c<3;++c) result[c]=mix(result[c],p[c],weight);
+            if (int(index)==overlay) {
+                result[0]=mix(result[0],1.f,weight*.48f);
+                result[1]*=1.f-weight*.48f;
+                result[2]*=1.f-weight*.48f;
+            }
+        }
+        return result;
+    }
+private:
+    std::vector<Layer> layers;
+};
+}
