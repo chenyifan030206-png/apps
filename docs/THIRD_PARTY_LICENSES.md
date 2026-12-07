@@ -1,0 +1,9 @@
+# 第三方许可证
+
+应用源码的最终开源或闭源发行方式待用户决定。
+
+- LibRaw `b94e53da2e0a0a9ea9f5d0b003f1b72a298520c3` 提供 LGPL-2.1 或 CDDL-1.0 选择。研究 APK 使用静态链接。对外发行前需确定所采用条款，按其要求处理对应源代码、通知以及适用的重新链接义务，或者评估动态链接方案。[LibRaw 版权说明](https://github.com/LibRaw/LibRaw/blob/b94e53da2e0a0a9ea9f5d0b003f1b72a298520c3/COPYRIGHT)
+- libjpeg-turbo `7723f50f3f66b9da74376e6d8badb6162464212c` 使用其 IJG、Modified BSD 和 zlib 许可证组合。源码和许可证由锁定的 checkout 提供。[libjpeg-turbo 许可证](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/7723f50f3f66b9da74376e6d8badb6162464212c/LICENSE.md)
+- AndroidX、Compose 和 Kotlin 依赖主要采用 Apache-2.0。完整传递依赖清单可用 `gradle :app:dependencies --configuration debugRuntimeClasspath` 生成。正式分发前逐项复核许可证及声明。
+- CalibRaw 保留于独立上游 checkout。研究版源码未引入 CalibRaw、darktable、RawTherapee 或 ART 实现，APK 未打包其代码或 AI 权重。[CalibRaw 许可证](https://github.com/Duecki1/CalibRaw/blob/1ceae7f06bb84ad818fc36c9b2c423a9b42ce9f2/COPYING)
+- 公共 RAW 样本用于测试，未随 APK 打包。样本编号与许可证见兼容矩阵。
