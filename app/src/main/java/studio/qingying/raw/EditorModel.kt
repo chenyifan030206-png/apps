@@ -75,7 +75,7 @@ internal object NativeRaw {
     external fun filePreview(path: String, kind: Int): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
                                     highlights: Float, crop: Int, pro: FloatArray?): IntArray
@@ -95,6 +95,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val undoStack = ArrayDeque<Edits>()
     private val redoStack = ArrayDeque<Edits>()
     private var gestureStart: Edits? = null
+    var dragPreview by mutableStateOf(false)
+        private set
     var selectedMask by mutableStateOf<String?>(null)
     var overlayMask by mutableStateOf<String?>(null)
     var photoTool by mutableStateOf<PhotoTool?>(null)
@@ -130,6 +132,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     var canRedo by mutableStateOf(false)
         private set
     var quality by mutableStateOf(95)
+    var exportSpace by mutableStateOf(ExportSpace.SRGB)
     var exportFormat by mutableStateOf(ExportFormat.JPEG)
     var inputFormat by mutableStateOf("")
         private set
@@ -433,6 +436,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         if (busy || proxy == null || value == edits) return
         previewOverride = null
         if (gestureStart == null) gestureStart = edits
+        dragPreview=true
         edits = value
         saveEdits(value)
     }
@@ -446,6 +450,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             }
         }
         gestureStart = null
+        dragPreview = false
         refreshHistory()
     }
 
@@ -475,6 +480,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         finishEdit()
         val p = edits
         val exportQuality = quality
+        val space = exportSpace
         busy = true
         status = "正在渲染并导出照片…"
         viewModelScope.launch {
@@ -483,7 +489,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     val temp = File.createTempFile("rawstudio-", ".${format.extension}", cache)
                     try {
                         val start = System.nanoTime()
-                        val size = file.export(temp, p, format, exportQuality)
+                        val size = file.export(temp, p, format, exportQuality, space)
                         val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
                         stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
                         android.util.Log.i("RawStudio", "${format.title} ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")

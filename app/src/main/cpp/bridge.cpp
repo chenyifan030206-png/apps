@@ -277,11 +277,12 @@ Java_studio_qingying_raw_NativeRaw_renderCpu(JNIEnv* env, jobject, jfloatArray d
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
         jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro, jint destination_space) {
     return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
-        const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop, copy_floats(env,pro)};
+        const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop, copy_floats(env,pro),
+            std::clamp(int(destination_space),0,2)};
         if (codec < 0 || codec > 2) throw std::runtime_error("未知的导出格式");
         switch (kind) {
             case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality);

@@ -63,7 +63,7 @@ inline Matrix display_matrix(float ev, float warmth, float tint) {
     return m;
 }
 
-inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highlights, bool scene_referred = true) {
+inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highlights, bool scene_referred = true, bool limit_gamut = true) {
     const float y = rgb[0] * 0.212639f + rgb[1] * 0.715169f + rgb[2] * 0.072192f;
     if (y <= 1e-7f) return {};
     const float low = 1.f / (1.f + 8.f * y);
@@ -74,6 +74,7 @@ inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highligh
     const float mapped = !scene_referred ? std::min(shaped, 1.f)
         : d <= 0.f ? shaped : 0.65f + 0.35f * d / (0.35f + d);
     for (auto& v : rgb) v = v * (mapped / y);
+    if (!limit_gamut) return rgb;
     const float low_channel = std::min({rgb[0], rgb[1], rgb[2]});
     const float high_channel = std::max({rgb[0], rgb[1], rgb[2]});
     float chroma = 1.f;

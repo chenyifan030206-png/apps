@@ -96,8 +96,9 @@ class RawAcceptanceTest {
             (neutral[3] and 255) > (neutral[2] and 255))
         val sample = Edits(.75f, -.3f, .2f, -.7f, .15f, .5f, 3)
         assertEquals(sample, Edits.read(sample.json().toString()))
+        assertEquals(5f, Edits.read(sample.json().put("ev", 5).toString()).ev)
         assertThrows(IllegalArgumentException::class.java) {
-            Edits.read(sample.json().put("ev", 5).toString())
+            Edits.read(sample.json().put("ev", 5.01).toString())
         }
     }
 

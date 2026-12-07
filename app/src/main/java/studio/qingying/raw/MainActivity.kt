@@ -126,12 +126,16 @@ private fun Studio(model: EditorModel) {
         title = { Text("导出照片") },
         text = {
             Column {
-                Text(if (model.edits.crop == 0 && model.edits.geometry == Geometry()) "原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
+                Text(if (model.edits.crop == 0 && model.edits.geometry == Geometry()) "原始像素尺寸" else "按当前裁剪导出")
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (format in ExportFormat.entries) {
                         FilterChip(model.exportFormat == format, { model.exportFormat = format },
                             label = { Text(format.title) })
                     }
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (space in ExportSpace.entries) FilterChip(model.exportSpace == space,
+                        { model.exportSpace = space }, label = { Text(space.title) })
                 }
                 if (model.exportFormat == ExportFormat.JPEG) {
                     Text("质量 ${model.quality}%")
@@ -183,9 +187,11 @@ private fun Photo(frame: Proxy, edits: Edits, model: EditorModel, original: Bool
                 onDispose { lifecycle.removeObserver(observer); view?.onPause() }
             }
         } else {
-            val bitmap by produceState<Bitmap?>(null, frame, edits, overlay) {
+            val drag=model.dragPreview && !original
+            val dragFrame=remember(frame) {frame.reduced(440)}
+            val bitmap by produceState<Bitmap?>(null, frame, edits, overlay, drag) {
                 value = withContext(Dispatchers.Default) {
-                    if (cpu) edits.professionalPreview(frame,overlay) else {
+                    if (cpu) edits.professionalPreview(if(drag)dragFrame else frame,overlay) else {
                         val rendered = edits.cpuPreview(frame)
                         val (w,h) = cropSize(frame.width,frame.height,edits.crop)
                         Bitmap.createBitmap(rendered, (frame.width-w)/2,(frame.height-h)/2,w,h)

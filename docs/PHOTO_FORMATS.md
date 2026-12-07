@@ -22,7 +22,7 @@ Android 系统格式能力参见 [Android 支持的媒体格式](https://develop
 | RW2、PEF、SRW | Panasonic DMC-LX7、Pentax K10D、Samsung NX500 |
 | DNG | Blackmagic Micro Cinema Camera |
 
-导出可选 JPEG、PNG、16 位 TIFF，遵循当前裁剪。PNG 和 TIFF 保留支持的透明通道，预览和 JPEG 将透明内容合成在白底上。普通照片按显示参照值处理，曝光等控件仍在线性工作空间运算。RAW 与 Radiance HDR 走高光压缩。导出为 sRGB。
+导出可选 JPEG、PNG、16 位 TIFF，遵循当前裁剪。PNG 和 TIFF 保留支持的透明通道，预览和 JPEG 将透明内容合成在白底上。普通照片按显示参照值处理，曝光等控件仍在线性工作空间运算。RAW 与 Radiance HDR 走高光压缩。Professional 预览版提供 sRGB、Display P3 和 Adobe RGB 输出。
 
 当前上限为 4500 万像素及 256 MB 原始文件。未逐一覆盖所有厂商的历史机型、RAW 压缩模式、专有格式、PSD 图层结构或动画序列。仓库保留 [相机 RAW 样本的细分验证](RAW_COMPATIBILITY.md)。
 

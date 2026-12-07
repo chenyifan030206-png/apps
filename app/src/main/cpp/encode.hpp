@@ -12,6 +12,7 @@ struct Parameters {
     float ev, warmth, tint, contrast, shadows, highlights;
     int crop;
     std::vector<float> pro;
+    int destination=0;
 };
 
 inline Crop centered_crop(int w, int h, int mode) {
@@ -24,6 +25,48 @@ inline Crop centered_crop(int w, int h, int mode) {
 inline Rgb preview_over_white(Rgb color, float alpha) {
     for (auto& channel : color) channel = 1.f + (channel - 1.f) * alpha;
     return color;
+}
+
+inline Rgb export_gamut(const Rgb& rgb,int destination) {
+    static constexpr Matrix p3{{{2.4934969f,-.9313836f,-.4027108f},
+        {-.8294890f,1.7626641f,.0236247f},{.0358458f,-.0761724f,.9568845f}}};
+    static constexpr Matrix adobe{{{2.0415879f,-.5650070f,-.3447314f},
+        {-.9692436f,1.8759675f,.0415551f},{.0134443f,-.1183624f,1.0151749f}}};
+    static const Matrix p3_from_srgb=multiply(p3,srgb_to_xyz);
+    static const Matrix adobe_from_srgb=multiply(adobe,srgb_to_xyz);
+    if(destination==0) return rgb;
+    return professional::gamut(multiply(destination==1?p3_from_srgb:adobe_from_srgb,rgb));
+}
+
+inline float export_transfer(float value,int destination) {
+    return destination==2?std::pow(std::clamp(value,0.f,1.f),256.f/563.f):encode_srgb(value);
+}
+
+inline const std::vector<uint8_t>& output_profile(int destination) {
+    static const auto build=[](bool adobe) {
+        cmsCIExyY white{.3127,.329,1.0};
+        cmsCIExyYTRIPLE primaries{{adobe?.64:.68,adobe?.33:.32,1.},
+            {adobe?.21:.265,adobe?.71:.69,1.},{.15,.06,1.}};
+        const double trc[7]={2.4,1./1.055,.055/1.055,1./12.92,.04045,0.,0.};
+        using Curve=std::unique_ptr<cmsToneCurve,decltype(&cmsFreeToneCurve)>;
+        Curve curve(adobe?cmsBuildGamma(nullptr,563./256.):cmsBuildParametricToneCurve(nullptr,4,trc),cmsFreeToneCurve);
+        if (!curve) throw std::runtime_error("无法创建输出传递曲线");
+        cmsToneCurve* rgb[3]={curve.get(),curve.get(),curve.get()};
+        auto profile=std::unique_ptr<void,decltype(&cmsCloseProfile)>(cmsCreateRGBProfile(&white,&primaries,rgb),cmsCloseProfile);
+        if(!profile) throw std::runtime_error("无法创建输出 ICC");
+        cmsSetProfileVersion(profile.get(),2.4);
+        auto name=std::unique_ptr<cmsMLU,decltype(&cmsMLUfree)>(cmsMLUalloc(nullptr,1),cmsMLUfree);
+        if(!name || !cmsMLUsetASCII(name.get(),"en","US",adobe?"Adobe RGB (1998)":"Display P3") ||
+            !cmsWriteTag(profile.get(),cmsSigProfileDescriptionTag,name.get())) throw std::runtime_error("无法命名输出 ICC");
+        cmsUInt32Number size=0;
+        if(!cmsSaveProfileToMem(profile.get(),nullptr,&size)||!size) throw std::runtime_error("无法生成输出 ICC");
+        std::vector<uint8_t> bytes(size);
+        if(!cmsSaveProfileToMem(profile.get(),bytes.data(),&size)) throw std::runtime_error("无法保存输出 ICC");
+        return bytes;
+    };
+    if(destination==2){static const auto profile=build(true);return profile;}
+    if(destination==1){static const auto profile=build(false);return profile;}
+    return srgb_profile();
 }
 
 inline Crop custom_crop(Crop base,const local_edits::Edits& local) {
@@ -45,7 +88,7 @@ public:
     OutputImage(const Frame& frame, const Parameters& edits)
         : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
           local_(edits.pro), source_(custom_crop(centered_crop(frame.width, frame.height, edits.crop),local_)),
-          crop(rotate_bounds(source_,local_.turns())), alpha(frame.has_alpha) {}
+          crop(rotate_bounds(source_,local_.turns())), alpha(frame.has_alpha), destination(edits.destination) {}
     Pixel pixel(int x, int y) const {
         const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
         const auto mapped=local_.transform()?local_.source(u,v,source_.w,source_.h):
@@ -56,7 +99,8 @@ public:
         const auto transform = [&](int ix, int iy) {
             auto p = frame_.pixel(ix, iy);
             p.rgb = display_linear(multiply(matrix_, p.rgb), edits_.contrast, edits_.shadows,
-                edits_.highlights, frame_.scene_referred);
+                edits_.highlights, frame_.scene_referred,
+                destination==0 || processor_.active() || local_.has_layers());
             return p;
         };
         auto p = transform(sx, sy);
@@ -81,6 +125,7 @@ public:
                 u,v,sample);
         }
         p.rgb=local_.adjust(p.rgb,original,int(std::round(fx)),int(std::round(fy)),frame_.width,frame_.height,sample);
+        p.rgb=export_gamut(p.rgb,destination);
         return p;
     }
 private:
@@ -93,6 +138,7 @@ private:
 public:
     const Crop crop;
     const bool alpha;
+    const int destination;
 };
 
 struct JpegError { jpeg_error_mgr base; jmp_buf jump; };
@@ -104,7 +150,7 @@ template<class Frame>
 bool write_jpeg(const OutputImage<Frame>& image, FILE* file, int quality) {
     const auto& crop = image.crop;
     std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
-    const auto& profile = srgb_profile();
+    const auto& profile = output_profile(image.destination);
     auto codec = std::make_unique<jpeg_compress_struct>();
     JpegError error{};
     codec->err = jpeg_std_error(&error.base);
@@ -127,7 +173,7 @@ bool write_jpeg(const OutputImage<Frame>& image, FILE* file, int quality) {
         for (int x = 0; x < crop.w; ++x) {
             const auto p = image.pixel(x, int(codec->next_scanline));
             const auto rgb = preview_over_white(p.rgb, p.alpha);
-            for (int c = 0; c < 3; ++c) pixels[3 * x + c] = encode(rgb[c]);
+            for (int c = 0; c < 3; ++c) pixels[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c],image.destination)*255.f));
         }
         JSAMPROW row = pixels.data();
         jpeg_write_scanlines(codec.get(), &row, 1);
@@ -152,13 +198,17 @@ bool write_png(const OutputImage<Frame>& image, FILE* file) {
     png_init_io(png, file);
     png_set_IHDR(png, info, crop.w, crop.h, 8, image.alpha ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
         PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_set_sRGB(png, info, PNG_sRGB_INTENT_RELATIVE);
+    if (image.destination==0) png_set_sRGB(png, info, PNG_sRGB_INTENT_RELATIVE);
+    else {
+        const auto& icc=output_profile(image.destination);
+        png_set_iCCP(png,info,image.destination==1?"Display P3":"Adobe RGB",PNG_COMPRESSION_TYPE_BASE,icc.data(),icc.size());
+    }
     png_write_info(png, info);
     for (int y = 0; y < crop.h; ++y) {
         for (int x = 0; x < crop.w; ++x) {
             auto* color = row.data() + size_t(x) * channels;
             const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = encode(p.rgb[c]);
+            for (int c = 0; c < 3; ++c) color[c] = uint8_t(std::lround(export_transfer(p.rgb[c],image.destination)*255.f));
             if (image.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
         }
         png_write_row(png, row.data());
@@ -174,7 +224,7 @@ bool write_tiff(const OutputImage<Frame>& image, const char* path) {
     if (!file) return false;
     auto* tiff = file.get();
     const auto& crop = image.crop;
-    const auto& profile = srgb_profile();
+    const auto& profile = output_profile(image.destination);
     const int channels = image.alpha ? 4 : 3;
     if (!(TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, crop.w) &&
             TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, crop.h) &&
@@ -195,7 +245,7 @@ bool write_tiff(const OutputImage<Frame>& image, const char* path) {
         for (int x = 0; x < crop.w; ++x) {
             auto* color = row.data() + size_t(x) * channels;
             const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = uint16_t(std::lround(encode_srgb(p.rgb[c]) * 65535.f));
+            for (int c = 0; c < 3; ++c) color[c] = uint16_t(std::lround(export_transfer(p.rgb[c],image.destination) * 65535.f));
             if (image.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
         }
         if (TIFFWriteScanline(tiff, row.data(), y, 0) < 0) return false;

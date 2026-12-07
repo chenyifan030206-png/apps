@@ -14,6 +14,8 @@ internal enum class ExportFormat(val title: String, val mimeType: String, val ex
     TIFF("16-bit TIFF", "image/tiff", "tiff", 2)
 }
 
+internal enum class ExportSpace(val title:String) { SRGB("sRGB"), P3("Display P3"), Adobe("Adobe RGB") }
+
 internal class PhotoFile private constructor(val file: File, private val kind: Int, val format: String) {
     fun preview(): Proxy = when (kind) {
         RAW -> NativeRaw.decode(file.absolutePath)
@@ -21,10 +23,10 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         else -> NativeRaw.filePreview(file.absolutePath, kind)
     }
 
-    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int): IntArray {
+    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int, space: ExportSpace = ExportSpace.SRGB): IntArray {
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
-            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket())
+            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(), space.ordinal)
         return if (kind == ANDROID) withBitmap(null, ::write) else write(null)
     }
 
