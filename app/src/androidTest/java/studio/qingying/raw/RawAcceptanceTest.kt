@@ -79,6 +79,20 @@ class RawAcceptanceTest {
         }
         assertFalse(identity.contentEquals(NativeRaw.matrix(0f, 0.5f, 0f)))
         assertFalse(identity.contentEquals(NativeRaw.matrix(0f, 0f, 0.5f)))
+        val reference = floatArrayOf(
+            -.01f, -.01f, -.01f,
+            .18f, .18f, .18f,
+            1f, 1f, 1f,
+            2f, 2f, 2f
+        )
+        val neutral = NativeRaw.renderCpu(reference, 0f, 0f, 0f, 0f, 0f, 0f)
+        assertEquals(0xff000000.toInt(), neutral[0])
+        for (pixel in neutral) {
+            assertEquals(pixel and 255, (pixel ushr 8) and 255)
+            assertEquals(pixel and 255, (pixel ushr 16) and 255)
+        }
+        assertTrue("Values above 1 must remain distinguishable after the soft shoulder",
+            (neutral[3] and 255) > (neutral[2] and 255))
         val sample = Edits(.75f, -.3f, .2f, -.7f, .15f, .5f, 3)
         assertEquals(sample, Edits.read(sample.json().toString()))
         assertThrows(IllegalArgumentException::class.java) {
