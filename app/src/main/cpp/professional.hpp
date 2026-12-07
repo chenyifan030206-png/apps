@@ -170,7 +170,7 @@ public:
             const float shared = mix(noise(u*scale,v*scale,seed),noise(u*scale*1.9f,v*scale*1.9f,seed+7),val(Roughness));
             for (int c=0;c<3;++c) p[c] += gain*mix(shared,noise(u*scale,v*scale,seed+53u*(c+1)),val(GrainColor));
         }
-        return gamut(p);
+        return cube(gamut(p));
     }
 private:
     std::vector<float> data_;
@@ -184,6 +184,27 @@ private:
         const int k = std::min(254,int(t));
         const auto* table = data_.data()+curve_begin+c*256;
         return mix(table[k],table[k+1],t-k);
+    }
+    Rgb cube(Rgb p) const {
+        if(data_.size() < packet_size+8) return p;
+        const auto* h=data_.data()+packet_size;
+        const int n=int(h[0]);
+        if(n<2 || n>33 || data_.size()<packet_size+8+size_t(n)*n*n*3 || h[1]<=0.f) return p;
+        int i[3]; float f[3];
+        for(int c=0;c<3;++c){
+            float span=h[5+c]-h[2+c];
+            if(span<=0.f) return p;
+            float x=unit((encode_srgb(p[c])-h[2+c])/span)*(n-1);
+            i[c]=std::min(n-2,int(x)); f[c]=x-i[c];
+        }
+        Rgb q{};
+        for(int z=0;z<2;++z) for(int y=0;y<2;++y) for(int x=0;x<2;++x){
+            size_t start=8+3*(i[0]+x+n*(i[1]+y+n*(i[2]+z)));
+            float w=(x?f[0]:1.f-f[0])*(y?f[1]:1.f-f[1])*(z?f[2]:1.f-f[2]);
+            for(int c=0;c<3;++c) q[c]+=w*h[start+c];
+        }
+        for(int c=0;c<3;++c) q[c]=decode_srgb(unit(q[c]));
+        return mix(p,q,unit(h[1]));
     }
     Rgb tone(Rgb p) const {
         const float y = unit(luminance(p));

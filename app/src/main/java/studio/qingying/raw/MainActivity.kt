@@ -106,10 +106,10 @@ private fun Studio(model: EditorModel) {
                 val wide = maxWidth > 650.dp && maxWidth > maxHeight
                 val toolHeight = (maxHeight * .45f).coerceAtMost(310.dp)
                 if (wide) Row(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else model.edits, Modifier.weight(1f).fillMaxHeight())
+                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), Modifier.weight(1f).fillMaxHeight())
                     Tools(model, original, { original = !original }, Modifier.width(345.dp).fillMaxHeight())
                 } else Column(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else model.edits, Modifier.weight(1f).fillMaxWidth())
+                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), Modifier.weight(1f).fillMaxWidth())
                     Tools(model, original, { original = !original }, Modifier.fillMaxWidth().height(toolHeight))
                 }
             }
@@ -204,8 +204,8 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
     }
     Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            listOf("自动", "光线", "颜色", "效果", "细节", "裁剪").forEachIndexed { index, label ->
-                FilterChip(page == index, { model.finishEdit(); page = index }, label = { Text(label) })
+            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "裁剪",7 to "版本").forEach { (index,label) ->
+                FilterChip(page == index, { model.finishEdit(); model.preview(null); page = index }, label = { Text(label) })
                 Spacer(Modifier.width(6.dp))
             }
             Spacer(Modifier.width(8.dp))
@@ -215,6 +215,8 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             when (page) {
                 0 -> SmartPanel(model)
+                6 -> PresetPanel(model)
+                7 -> VersionPanel(model)
                 1 -> {
                     var sub by remember { mutableIntStateOf(0) }
                     Options(listOf("基础光线","曲线","高级影调"),sub){sub=it}

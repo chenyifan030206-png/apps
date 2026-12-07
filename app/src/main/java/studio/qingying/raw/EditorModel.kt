@@ -16,6 +16,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONArray
+import java.util.UUID
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -96,6 +98,16 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         private set
     var busy by mutableStateOf(false)
         private set
+    var previewOverride by mutableStateOf<Edits?>(null)
+        private set
+    var savedPresets by mutableStateOf(readPresets())
+        private set
+    var favorites by mutableStateOf(store.getStringSet("preset_favorites",emptySet()).orEmpty().toSet())
+        private set
+    var versions by mutableStateOf<List<Pair<String,Edits>>>(emptyList())
+        private set
+    var copiedSettings by mutableStateOf<Edits?>(null)
+        private set
     var canUndo by mutableStateOf(false)
         private set
     var canRedo by mutableStateOf(false)
@@ -155,6 +167,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 title = loaded.first
                 edits = store.getString(uri.toString(), null)
                     ?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
+                versions = readVersions(uri)
+                previewOverride = null
                 undoStack.clear()
                 redoStack.clear()
                 refreshHistory()
@@ -174,6 +188,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     fun update(value: Edits) {
         if (busy || proxy == null || value == edits) return
+        previewOverride = null
         if (gestureStart == null) gestureStart = edits
         edits = value
         saveEdits(value)
@@ -243,6 +258,106 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 busy = false
             }
         }
+    }
+
+    fun preview(value:Edits?) { previewOverride=value }
+
+    fun favorite(id:String) {
+        favorites=if(id in favorites) favorites-id else favorites+id
+        store.edit().putStringSet("preset_favorites",favorites).apply()
+    }
+
+    fun savePreset(name:String,category:String,edit:Edits=edits, id:String=UUID.randomUUID().toString()) {
+        if(name.isBlank() || category.isBlank()) return
+        val item=Preset(id,name.trim().take(70),category.trim().take(30),edit)
+        savedPresets=(listOf(item)+savedPresets.filter { it.id!=id }).take(80)
+        persistPresets()
+    }
+
+    fun deletePreset(id:String) {
+        savedPresets=savedPresets.filter { it.id!=id }
+        persistPresets()
+    }
+
+    private fun persistPresets() {
+        store.edit().putString("user_presets", JSONArray(savedPresets.map { it.json() }).toString()).apply()
+    }
+
+    private fun readPresets():List<Preset> {
+        val list=runCatching { JSONArray(store.getString("user_presets","[]")) }.getOrNull() ?: return emptyList()
+        return (0 until list.length()).mapNotNull { runCatching { Preset.read(list.getJSONObject(it)) }.getOrNull() }
+    }
+
+    fun importPreset(uri:Uri) {
+        viewModelScope.launch {
+            try {
+                val preset=withContext(Dispatchers.IO) {
+                    val name=resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)
+                        ?.use { if(it.moveToFirst()) it.getString(0) else null } ?: "导入预设"
+                    val text=(resolver.openInputStream(uri) ?: throw IOException("无法打开预设")).bufferedReader().use {
+                        val buffer=CharArray(8192)
+                        val result=StringBuilder()
+                        while(true) {
+                            val size=it.read(buffer)
+                            if(size<0) break
+                            if(result.length+size>2_000_000) throw IOException("预设文件过大")
+                            result.append(buffer,0,size)
+                        }
+                        result.toString()
+                    }
+                    PresetImport.parse(name,text)
+                }
+                savePreset(preset.name,preset.category,preset.edit,preset.id)
+                status="已导入 ${preset.name}"
+            } catch(e:CancellationException){throw e} catch(e:Exception){status=e.message ?: "无法导入预设"}
+        }
+    }
+
+    fun exportPreset(uri:Uri, preset:Preset) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val out=resolver.openOutputStream(uri,"w") ?: throw IOException("目标不可写")
+                    out.writer().use { it.write(preset.json().toString()) }
+                }
+                status="已保存预设 ${preset.name}"
+            } catch(e:CancellationException){throw e} catch(e:Exception){status=e.message ?: "无法保存预设"}
+        }
+    }
+
+    fun captureVersion(name:String) {
+        if(name.isBlank()) return
+        versions=(listOf(name.trim().take(70) to edits)+versions).take(40)
+        persistVersions()
+    }
+
+    fun removeVersion(index:Int) {
+        versions=versions.filterIndexed { i,_->i!=index }
+        persistVersions()
+    }
+
+    private fun persistVersions() {
+        val uri=source ?: return
+        store.edit().putString("versions:$uri",JSONArray(versions.map { (n,e) ->
+            JSONObject().put("name",n).put("edit",e.json())
+        }).toString()).apply()
+    }
+
+    private fun readVersions(uri:Uri):List<Pair<String,Edits>> {
+        val array=runCatching {JSONArray(store.getString("versions:$uri","[]"))}.getOrNull() ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index -> runCatching {
+            val row=array.getJSONObject(index)
+            row.getString("name") to Edits.read(row.getJSONObject("edit").toString())
+        }.getOrNull() }
+    }
+
+    fun copySettings() { copiedSettings=edits }
+
+    fun pasteSettings(light:Boolean,color:Boolean,effects:Boolean) {
+        val copied=copiedSettings ?: return
+        val p=Preset("clipboard","复制调整","",copied)
+        update(Presets.apply(edits,p,1f,light,color,effects))
+        finishEdit()
     }
 
     private fun saveEdits(value: Edits) {

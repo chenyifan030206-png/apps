@@ -37,7 +37,9 @@ data class Pros(
     val curves: Map<Int, List<CurvePoint>> = emptyMap(),
     val hsl: Map<Int, Float> = emptyMap(),
     val wheels: Map<Int, Float> = emptyMap(),
-    val mono: Map<Int, Float> = emptyMap()
+    val mono: Map<Int, Float> = emptyMap(),
+    val lut: CubeLut? = null,
+    val lutAmount: Float = 1f
 ) {
     internal operator fun get(control: Control) = values[control.name] ?: control.neutral
     internal fun set(control: Control, value: Float): Pros {
@@ -49,6 +51,7 @@ data class Pros(
         put("hsl", JSONObject(hsl.mapKeys { it.key.toString() }))
         put("wheels", JSONObject(wheels.mapKeys { it.key.toString() }))
         put("mono", JSONObject(mono.mapKeys { it.key.toString() }))
+        lut?.let { put("lut",it.json());put("lutAmount",lutAmount.toDouble()) }
         put("curves", JSONObject().apply {
             for ((i, knots) in curves) put(i.toString(), JSONArray().apply {
                 for (k in knots) put(JSONArray().put(k.x.toDouble()).put(k.y.toDouble()))
@@ -59,7 +62,14 @@ data class Pros(
     internal fun renderPayload(): FloatArray? {
         if (this == Pros()) return null
         val n = Control.entries.size
-        return FloatArray(n + 44 + 5 * 256).also { packet ->
+        val start = n + 44 + 5 * 256
+        return FloatArray(start + 8 + (lut?.samples?.size ?: 0)).also { packet ->
+            lut?.let { cube ->
+                packet[start] = cube.size.toFloat()
+                packet[start+1] = lutAmount
+                for(i in 0..2) { packet[start+2+i] = cube.domainMin[i]; packet[start+5+i] = cube.domainMax[i] }
+                for(i in cube.samples.indices) packet[start+8+i] = cube.samples[i]
+            }
             for (control in Control.entries) packet[control.ordinal] = this[control]
             hsl.forEach { (i,v) -> if (i in 0..23) packet[n + i] = v }
             wheels.forEach { (i,v) -> if (i in 0..11) packet[n + 24 + i] = v }
@@ -109,7 +119,8 @@ data class Pros(
                     knots.zipWithNext().all { (a,b) -> b.x - a.x >= .005f } && knots != identity) i to knots else null
             }.toMap()
             return Pros(values, curveMap, indexMap("hsl", 24),
-                indexMap("wheels", 12) { if (it % 3 == 0) 359f else 1f }, indexMap("mono", 8))
+                indexMap("wheels", 12) { if (it % 3 == 0) 359f else 1f }, indexMap("mono", 8),
+                CubeLut.read(src.optJSONObject("lut")),src.optDouble("lutAmount",1.0).toFloat().coerceIn(0f,1f))
         }
     }
 }
