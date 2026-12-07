@@ -38,3 +38,5 @@ Phase 0 上游 APK 状态及阻塞项见 [测试报告](TEST_REPORT.md)。本研
 - darktable 的 `src/iop/colorbalancergb.c` 以工作空间为基础构造色域 LUT。RawTherapee 的 `rtengine/rawimagesource.cc` 处理传感器缩放、黑白电平和去马赛克，`rtengine/camconst.json` 提供相机数据。ART 的 `src/engine/` 有局部对比度与引导滤波实现。这些仅作为技术参考。
 - Little CMS 的 `src/cmsxform.c` 提供转换和越界检查。Lensfun 的 `libs/lensfun/database.cpp` 与 `modifier.cpp` 分开处理镜头匹配和图像校正。wgpu 的 Vulkan 后端位于 `wgpu-hal/src/vulkan/`，`wgpu/src/api/surface.rs` 区分 Surface 超时与丢失。
 - MediaPipe Android 分割示例提供模型下载及验证任务。LiteRT 的 `litert/c/` 提供 C 接口和能力检测。HDRNet 的 `hdrnet/models.py` 结合低分辨率系数预测和双边网格采样。研究 APK 尚未运行这些库的模型或功能。
+
+Linux 环境可用 `scripts/build-calibraw-baseline.sh` 重试固定提交的 Debug 构建。该脚本使用预装的 Linux Android SDK、GNU 构建工具和 JDK，并沿用上游许可声明生成及 16 KB 检查。
