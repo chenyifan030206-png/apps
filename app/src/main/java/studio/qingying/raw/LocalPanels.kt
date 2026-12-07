@@ -11,7 +11,8 @@ import androidx.compose.ui.unit.dp
 internal enum class PhotoTool(val label: String) {
     MaskBrush("在照片上绘制一笔"), MaskPolygon("按轮廓拖动，抬手闭合"),
     RepairClone("先点目标，再点取样位置"), RepairHeal("先点目标，再点取样位置"),
-    WhiteBalance("点选中性灰或白色区域"), PointColor("点选照片上的颜色")
+    WhiteBalance("点选中性灰或白色区域"), PointColor("点选照片上的颜色"),
+    MaskColor("点选蒙版颜色"), AutoHeal("点选需要修复的污点")
 }
 
 @Composable
@@ -28,6 +29,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
             shapeIndex = 0
         }, label = { Text("+ ${type.title}") }, enabled = masks.size < 24)
     }
+    if (repairs) TextButton(enabled=masks.size<24,onClick={model.addMask(ShapeType.Heal,true)}) { Text("点选污点 · 自动取样") }
     if (visible.isEmpty()) return
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (layer in visible) FilterChip(layer.id == selected?.id, {
@@ -60,8 +62,13 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     }
     EditSlider("不透明度", selected.opacity, 0f..1f, true, "", { value -> edit { it.copy(opacity = value) } }, ::done, 1f)
     if (!repairs) {
+        TextButton(enabled=selected.controls.isNotEmpty(),onClick={edit {it.copy(controls=emptyMap())};done()}) {Text("重置局部调整")}
         EditSlider("扩张/收缩", selected.expansion, -.2f.. .2f, true, "", { value -> edit { it.copy(expansion = value) } }, ::done)
         Row(Modifier.horizontalScroll(rememberScrollState())) {
+            TextButton(enabled=selected.shapes.size<24,onClick={
+                shapeIndex=selected.shapes.size
+                model.addShape(selected.id,ShapeType.Brush,ShapeOp.Subtract)
+            }) {Text("橡皮擦")}
             for (type in types) TextButton(enabled = selected.shapes.size < 24, onClick = {
                 shapeIndex = selected.shapes.size
                 model.addShape(selected.id, type)
@@ -109,6 +116,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
 }
 
 internal fun toolFor(type: ShapeType) = when (type) {
+    ShapeType.Color -> PhotoTool.MaskColor
     ShapeType.Brush -> PhotoTool.MaskBrush
     ShapeType.Polygon -> PhotoTool.MaskPolygon
     ShapeType.Clone -> PhotoTool.RepairClone

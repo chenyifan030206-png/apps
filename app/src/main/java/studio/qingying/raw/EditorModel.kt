@@ -217,20 +217,20 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addMask(type: ShapeType) {
+    fun addMask(type: ShapeType, autoHeal: Boolean = false) {
         if(edits.masks.size>=24) return
         val layer=MaskLayer(name=type.title+" "+(edits.masks.size+1),shapes=listOf(defaultShape(type)))
         update(edits.copy(masks=edits.masks+layer))
         finishEdit()
         selectedMask=layer.id
         if(type.ordinal<ShapeType.Clone.ordinal) overlayMask=layer.id
-        toolFor(type)?.let { selectPhotoTool(it,layer.id,0) }
+        (if(autoHeal) PhotoTool.AutoHeal else toolFor(type))?.let { selectPhotoTool(it,layer.id,0) }
     }
 
-    fun addShape(id: String,type:ShapeType) {
+    fun addShape(id: String,type:ShapeType,op:ShapeOp=ShapeOp.Add) {
         val layer=edits.masks.find { it.id==id } ?: return
         if(layer.shapes.size>=24) return
-        changeMask(id) { it.copy(shapes=it.shapes+defaultShape(type)) }
+        changeMask(id) { it.copy(shapes=it.shapes+defaultShape(type).copy(op=op)) }
         finishEdit()
         toolFor(type)?.let { selectPhotoTool(it,id,layer.shapes.size) }
     }
@@ -287,12 +287,39 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 changeShape(id,shapeTarget) { it.copy(a=target.x,b=target.y,c=first.x,d=first.y,
                     points=it.points.ifEmpty { listOf(CurvePoint(.04f,0f)) }) }
             }
-            PhotoTool.WhiteBalance,PhotoTool.PointColor -> sampleColor(frame,first)
+            PhotoTool.AutoHeal -> {
+                val id=selectedMask ?: return
+                val radius=.032f
+                val pick=chooseRepairSource(frame,first,radius)
+                changeShape(id,shapeTarget) { it.copy(a=first.x,b=first.y,c=pick.x,d=pick.y,
+                    points=listOf(CurvePoint(radius,0f))) }
+            }
+            PhotoTool.WhiteBalance,PhotoTool.PointColor,PhotoTool.MaskColor -> sampleColor(frame,first)
             null -> return
         }
         photoTool=null
         repairTarget=null
         finishEdit()
+    }
+
+    private fun chooseRepairSource(frame:Proxy, target:CurvePoint,radius:Float):CurvePoint {
+        val offsets=listOf(CurvePoint(-1f,0f),CurvePoint(0f,1f),CurvePoint(1f,0f),CurvePoint(0f,-1f),
+            CurvePoint(-.71f,-.71f),CurvePoint(.71f,-.71f),CurvePoint(.71f,.71f),CurvePoint(-.71f,.71f))
+        fun shifted(p:CurvePoint,o:CurvePoint,m:Float)=CurvePoint(
+            (p.x+o.x*radius*m).coerceIn(radius,1f-radius),(p.y+o.y*radius*m).coerceIn(radius,1f-radius))
+        fun sample(p:CurvePoint):Int {
+            val x=(p.x*frame.width).toInt().coerceIn(0,frame.width-1)
+            val y=(p.y*frame.height).toInt().coerceIn(0,frame.height-1)
+            return 3*(y*frame.width+x)
+        }
+        val around=offsets.map {sample(shifted(target,it,1.1f))}
+        return offsets.map { shifted(target,it,2.75f) }.maxBy {candidate ->
+            val distance=hypot(candidate.x-target.x,candidate.y-target.y)/radius
+            if(distance<1.7f) Float.NEGATIVE_INFINITY else -offsets.indices.sumOf { j ->
+                val a=around[j];val b=sample(shifted(candidate,offsets[j],1.1f))
+                (0..2).sumOf { c -> abs(frame.rgb[a+c]-frame.rgb[b+c]).toDouble() }
+            }.toFloat()
+        }
     }
 
     private fun sampleColor(frame:Proxy,point:CurvePoint) {
@@ -325,7 +352,10 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             val q=.025904f*l+.78277177f*m-.80867577f*s
             val deg=((atan2(q,a)*180f/PI.toFloat()+360f)%360f)
             val L=.21045426f*l+.79361779f*m-.00407205f*s
-            update(edits.copy(pro=edits.pro.set(Control.PointHue,deg).set(Control.PointChroma,hypot(a,q)*3f).set(Control.PointLuma,L)))
+            if(photoTool==PhotoTool.MaskColor) {
+                val id=selectedMask ?: return
+                changeShape(id,shapeTarget) {it.copy(a=deg/360f)}
+            } else update(edits.copy(pro=edits.pro.set(Control.PointHue,deg).set(Control.PointChroma,hypot(a,q)*3f).set(Control.PointLuma,L)))
         }
     }
 
