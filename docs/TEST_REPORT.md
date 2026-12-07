@@ -37,14 +37,18 @@ adb logcat -d -s PhotoFormatsTest:I RawStudioTest:I
 
 ## Professional 预览版
 
-Android 15 x86_64 模拟器按 4096 和 16384 字节页面分别执行完整套件。两个环境均通过 15 项仪器化测试。APK v2 签名、ZIP 16 KB 对齐，以及 arm64-v8a 与 x86_64 共四份 ELF 的 LOAD 段对齐均通过。
+Android 15 x86_64 模拟器按 4096 和 16384 字节页面分别执行完整套件。两个环境均通过 16 项通用仪器化测试和新增的多场景测试。APK v2 签名、ZIP 16 KB 对齐，以及 arm64-v8a 与 x86_64 共六份 ELF（含 MediaPipe）的 LOAD 段对齐均通过。
 
-- 保留并复跑 19 份普通图档与 14 份实拍 RAW。检查解码、修改、导出尺寸、TIFF 位深及输入文件哈希。4 KB 与 16 KB 的完整测试分别用时约 74.1 秒与 73.5 秒。
+- 保留并复跑 19 份普通图档与 14 份实拍 RAW。检查解码、修改、导出尺寸、TIFF 位深及输入文件哈希。4 KB 与 16 KB 的完整运行日志随交付。
 - 组合专业调色在普通 JPEG 测试图和 DNG 上原尺寸导出；60 项预设分别生成缩小图并校验像素输出差异。基础兼容断言覆盖正 5 EV 有效、超过 5 EV 无效。
 - 普通 JPEG 与 RAW 均检查径向蒙版像素修改、蒙版外保持、覆盖预览、隐藏复原及旋转对齐。普通 JPEG 另外检查自由裁剪与仿制导出。自动污点取样的感知质量待实拍与真机验收。
 - 参考匹配对不同亮度来源给出不同方向的曝光调整，摄影意图按统计产生参数差异。组图文件选择器、成组修改及重开后的完整人工操作仍待验收。
 - Display P3 和 Adobe RGB 各完成 JPEG、PNG 和 16 位 TIFF 写出及回读。桌面 Pillow/Little CMS 从六个文件均解析到所选 ICC 配置。
 - 实际界面截取了曲线、预设和蒙版。实拍比较使用 raw.pixls.us 的 Blackmagic Micro Cinema Camera DNG（SHA-256 见取样脚本），提供源 DNG、850 × 478 处理前后 PNG 和精确参数 JSON。该预览对照另有独立的原尺寸导出用例。
-- 待完成 20 张多场景新增实拍合集、针对全部控件的 UI 自动化、独立桌面显影器视觉质量对照、真实设备性能与 30 分钟稳定性。HDR 真机能力、AI 局部分割、AI 消除与估深未完成验收。
+- 新增 23 张实拍 JPEG，涵盖肖像、低照度、夜景、逆光、风光、建筑和混合光。两种模拟器均逐张检查应用调整后的像素变化、输入及导出尺寸，以及源文件不变。样品数据中的 ISO 验证仍待补。
+- MediaPipe 离线人像测试确认整人、头发及面部皮肤产生不同的覆盖图，面部皮肤局部曝光修改及蒙版往返通过。真机边缘质量、实拍 RAW 人像、通用主体、天空、AI 消除与估深仍待完成。
+- 待完成全部控件 UI 自动化、独立桌面显影器视觉质量对照、真实设备性能与 30 分钟稳定性及 HDR 真机验收。
 
-全套使用上文 0.2 的样本参数，移除 class 过滤运行即可。新测试分别为 ProfessionalAcceptanceTest、PresetAcceptanceTest、LocalEditingAcceptanceTest 和 StyleAndColorAcceptanceTest。
+全套使用上文 0.2 的样本参数，移除 class 过滤运行即可。新测试分别为 ProfessionalAcceptanceTest、PresetAcceptanceTest、LocalEditingAcceptanceTest、StyleAndColorAcceptanceTest、PersonMaskAcceptanceTest 和 SceneAcceptanceTest。
+
+新增场景图由 `python scripts/fetch-professional-scenes.py <fixtures>` 下载并校验。按前述流程将图复制至测试应用的 `files/`。人像分割用例另需以 `pro-portrait.jpg` 保存[测试肖像](https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=768&q=85)，SHA-256 为 `dec96bc5986549c7ae44e43c717068e80b770f05e0b41044044af11093eee66e`。样本采用 [Unsplash License](https://unsplash.com/license)。

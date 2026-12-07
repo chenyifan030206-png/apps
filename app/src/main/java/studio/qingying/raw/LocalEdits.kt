@@ -1,12 +1,15 @@
 package studio.qingying.raw
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.*
 
 enum class ShapeType(val title:String) {
-    Radial("径向"), Linear("线性"), Luminance("亮度范围"), Color("颜色范围"), Brush("画笔"), Polygon("多边形"), Clone("仿制"), Heal("修复")
+    Radial("径向"), Linear("线性"), Luminance("亮度范围"), Color("颜色范围"), Brush("画笔"), Polygon("多边形"), Clone("仿制"), Heal("修复"), AiPerson("AI 人像");
+
+    val repair: Boolean get() = this == Clone || this == Heal
 }
 enum class ShapeOp(val title:String) { Add("添加"), Subtract("减去"), Intersect("交集") }
 
@@ -14,11 +17,13 @@ data class MaskShape(
     val type:ShapeType,
     val op:ShapeOp = ShapeOp.Add,
     val a:Float=.5f,val b:Float=.5f,val c:Float=.3f,val d:Float=.22f,
-    val feather:Float=.35f, val points:List<CurvePoint> = emptyList()
+    val feather:Float=.35f, val points:List<CurvePoint> = emptyList(),
+    val coverage: String? = null
 ) {
     internal fun json()=JSONObject().put("type",type.name).put("op",op.name)
-        .put("v",JSONArray(listOf(a,b,c,d,feather))).put("points",JSONArray(points.map { listOf(it.x,it.y) }))
+        .put("v",JSONArray(listOf(a,b,c,d,feather))).put("points",JSONArray(points.map { listOf(it.x,it.y) })).put("coverage",coverage)
     companion object {
+        internal const val AI_EDGE=96
         internal fun read(o:JSONObject):MaskShape {
             val ar=o.getJSONArray("v")
             fun number(i:Int)=ar.getDouble(i).toFloat().also {require(it.isFinite())}
@@ -28,7 +33,7 @@ data class MaskShape(
                 List(min(p.length(),160)){i->
                     val q=p.getJSONArray(i)
                     CurvePoint(q.getDouble(0).toFloat().coerceIn(0f,1f),q.getDouble(1).toFloat().coerceIn(0f,1f))
-                })
+                }, o.optString("coverage").takeIf {it.length==AI_EDGE*AI_EDGE*4/3})
         }
     }
 }
@@ -127,6 +132,11 @@ internal fun Edits.rendererPacket(maskOverlay:Int=-1):FloatArray? {
         for(s in layer.shapes) {
             tail.addAll(listOf(s.type.ordinal.toFloat(),s.op.ordinal.toFloat(),s.a,s.b,s.c,s.d,s.feather,s.points.size.toFloat()))
             for(p in s.points){tail.add(p.x);tail.add(p.y)}
+            if(s.type==ShapeType.AiPerson) {
+                val grid=s.coverage?.let {runCatching {Base64.decode(it,Base64.NO_WRAP)}.getOrNull()}
+                for(i in 0 until MaskShape.AI_EDGE*MaskShape.AI_EDGE)
+                    tail.add((grid?.getOrNull(i)?.toInt()?.and(255)?:0)/255f)
+            }
         }
     }
     return base + tail.toFloatArray()

@@ -11,6 +11,8 @@ struct Shape {
     int type, operation;
     float a, b, c, d, feather;
     std::vector<std::array<float, 2>> points;
+    static constexpr int grid_edge=96;
+    std::vector<float> grid;
 
     float weight(float x, float y, const Rgb& rgb, float expansion) const {
         const float f = std::max(.001f, unit(feather));
@@ -35,6 +37,15 @@ struct Shape {
             const float distance = std::abs(std::remainder(angle-a*360.f,360.f));
             const float radius = std::max(1.f,(b+expansion)*180.f);
             return smooth(.003f,.045f,chroma)*(1.f-smooth(radius*(1.f-f),radius,distance));
+        }
+        if(type==8 && !grid.empty()) {
+            const float u=std::clamp(x*grid_edge-.5f,0.f,float(grid_edge-1));
+            const float v=std::clamp(y*grid_edge-.5f,0.f,float(grid_edge-1));
+            const int l=int(u), t=int(v), r=std::min(l+1,grid_edge-1), b=std::min(t+1,grid_edge-1);
+            const float a=mix(grid[t*grid_edge+l],grid[t*grid_edge+r],u-l);
+            const float z=mix(grid[b*grid_edge+l],grid[b*grid_edge+r],u-l);
+            const float confidence=mix(a,z,v-t)+expansion;
+            return smooth(.52f-f*.41f,.53f+f*.41f,confidence);
         }
         if (type == 4 || type == 5) {
             if (points.empty()) return 0.f;
@@ -102,11 +113,17 @@ public:
             for(int j=0;j<int(shapes);++j) {
                 if(idx+8>packet.size()) return;
                 const float kind=next(), operation=next();
-                if (!(kind>=0 && kind<=7 && operation>=0 && operation<=2)) return;
-                Shape s{int(kind),int(operation),next(),next(),next(),next(),next(),{}};
+                if (!(kind>=0 && kind<=8 && operation>=0 && operation<=2)) return;
+                Shape s{int(kind),int(operation),next(),next(),next(),next(),next(),{},{}};
                 const float points=next();
                 if (!(points>=0 && points<=160) || idx+2*size_t(points)>packet.size()) return;
                 for (int p=0;p<int(points);++p) s.points.push_back({next(),next()});
+                if(s.type==8) {
+                    const size_t count=Shape::grid_edge*Shape::grid_edge;
+                    if(idx+count>packet.size()) return;
+                    s.grid.assign(packet.begin()+idx,packet.begin()+idx+count);
+                    idx+=count;
+                }
                 layer.shapes.push_back(std::move(s));
             }
             layers.push_back(std::move(layer));
@@ -140,7 +157,7 @@ public:
             const auto& layer=layers[index];
             if(!layer.visible) continue;
             for(const auto& shape:layer.shapes) {
-                if(shape.type<6 || shape.points.empty()) continue;
+                if(shape.type<6 || shape.type>7 || shape.points.empty()) continue;
                 const float radius=std::max(.003f,shape.points.front()[0]);
                 const float distance=std::hypot(u-shape.a,v-shape.b);
                 if(distance>=radius) continue;

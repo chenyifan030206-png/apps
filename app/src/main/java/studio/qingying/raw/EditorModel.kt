@@ -280,6 +280,30 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun segmentPerson(region: PersonRegion) {
+        val frame=proxy ?: return
+        if(busy||edits.masks.size>=24) return
+        val app=getApplication<Application>()
+        finishEdit()
+        busy=true
+        status="正在本机识别 · "+region.title
+        viewModelScope.launch {
+            try {
+                val coverage=withContext(Dispatchers.Default) { PersonMasks.segment(app,frame,region) }
+                busy=false
+                val layer=MaskLayer(name=region.title,shapes=listOf(MaskShape(ShapeType.AiPerson,coverage=coverage)))
+                update(edits.copy(masks=edits.masks+layer))
+                finishEdit()
+                selectedMask=layer.id
+                overlayMask=layer.id
+                photoTool=null
+                status=""
+            } catch(e:CancellationException) {throw e}
+            catch(e:Exception) {status=e.localizedMessage ?: "无法生成人像蒙版"}
+            finally {busy=false}
+        }
+    }
+
     fun changeMask(id: String, f: (MaskLayer) -> MaskLayer) {
         update(edits.copy(masks=edits.masks.map { if(it.id==id) f(it) else it }))
     }
@@ -296,7 +320,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         update(edits.copy(masks=edits.masks+layer))
         finishEdit()
         selectedMask=layer.id
-        if(type.ordinal<ShapeType.Clone.ordinal) overlayMask=layer.id
+        if(!type.repair) overlayMask=layer.id
         (if(autoHeal) PhotoTool.AutoHeal else toolFor(type))?.let { selectPhotoTool(it,layer.id,0) }
     }
 

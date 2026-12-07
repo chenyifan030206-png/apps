@@ -18,7 +18,7 @@ internal enum class PhotoTool(val label: String) {
 @Composable
 internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     val masks = model.edits.masks
-    val visible = masks.filter { layer -> layer.shapes.any { (it.type.ordinal >= ShapeType.Clone.ordinal) == repairs } }
+    val visible = masks.filter { layer -> layer.shapes.any { it.type.repair == repairs } }
     val selected = visible.find { it.id == model.selectedMask } ?: visible.lastOrNull()
     val types = if (repairs) listOf(ShapeType.Clone, ShapeType.Heal) else ShapeType.entries.take(6)
     var rename by remember(selected?.id) { mutableStateOf<String?>(null) }
@@ -28,6 +28,12 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
             model.addMask(type)
             shapeIndex = 0
         }, label = { Text("+ ${type.title}") }, enabled = masks.size < 24)
+    }
+    if (!repairs) {
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            for(label in PersonRegion.entries) AssistChip(onClick={model.segmentPerson(label)},enabled=!model.busy&&masks.size<24,
+                label={Text(label.title)})
+        }
     }
     if (repairs) TextButton(enabled=masks.size<24,onClick={model.addMask(ShapeType.Heal,true)}) { Text("点选污点 · 自动取样") }
     if (visible.isEmpty()) return
@@ -97,7 +103,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
             ShapeType.Luminance -> listOf("最低亮度", "最高亮度")
             ShapeType.Color -> listOf("中心色相", "色相范围")
             ShapeType.Brush -> listOf("画笔半径")
-            ShapeType.Polygon -> emptyList()
+            ShapeType.Polygon,ShapeType.AiPerson -> emptyList()
             else -> listOf("目标 X", "目标 Y", "取样 X", "取样 Y")
         }
         for ((i, label) in captions.withIndex()) {

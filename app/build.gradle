@@ -24,6 +24,7 @@ android {
         cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.22.1' }
     }
     buildFeatures { compose true }
+    androidResources { noCompress += "tflite" }
     packaging { jniLibs { useLegacyPackaging false } }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -32,6 +33,7 @@ android {
 }
 kotlin { jvmToolchain(17) }
 dependencies {
+    implementation "com.google.mediapipe:tasks-vision:0.10.29"
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'junit:junit:4.13.2'
     implementation platform('androidx.compose:compose-bom:2025.05.01')

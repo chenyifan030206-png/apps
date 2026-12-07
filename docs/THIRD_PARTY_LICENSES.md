@@ -14,4 +14,6 @@
 - OpenJPEG 为 BSD-2-Clause。libjxl 为 BSD-3-Clause，其锁定的 Brotli、Highway 和 SkCMS 子模块分别提供 MIT、Apache-2.0 与 BSD-3-Clause 许可证。
 - 版本和提交由 `scripts/fetch-deps.ps1` 锁定。第三方源码 checkout 提供相应原始许可证。
 
-Professional 预览版沿用以上第三方库，使用现有 Little CMS 生成输出 ICC 配置。内置预设为项目原创参数。未分发 Adobe 预设或 AI 模型权重。
+Professional 预览版沿用以上第三方库，使用现有 Little CMS 生成输出 ICC 配置。内置预设为项目原创参数。未分发 Adobe 预设。
+
+MediaPipe Tasks Vision 0.10.29 和 Google 的 MediaPipe 多类自拍分割模型使用 Apache License 2.0。APK 包含许可证副本，模型来源与哈希见 [AI 模型评估](AI_MODELS.md)。

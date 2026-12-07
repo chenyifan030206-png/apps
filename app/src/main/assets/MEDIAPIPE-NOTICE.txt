@@ -1,0 +1,3 @@
+Google MediaPipe Tasks Vision 0.10.29 and MediaPipe Multiclass Segmentation (256 x 256).
+Apache License, Version 2.0. See MEDIAPIPE-LICENSE.txt.
+Model card: https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf
