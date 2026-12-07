@@ -239,7 +239,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
     }
     Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "几何",8 to "蒙版",9 to "修复",7 to "版本").forEach { (index,label) ->
+            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "几何",8 to "蒙版",9 to "修复",10 to "风格",7 to "版本").forEach { (index,label) ->
                 FilterChip(page == index, { model.finishEdit(); model.preview(null); model.photoTool=null; if(index!=8) model.overlayMask=null; page = index }, label = { Text(label) })
                 Spacer(Modifier.width(6.dp))
             }
@@ -254,6 +254,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                 7 -> VersionPanel(model)
                 8 -> LocalPanel(model,false)
                 9 -> LocalPanel(model,true)
+                10 -> StylePanel(model)
                 1 -> {
                     var sub by remember { mutableIntStateOf(0) }
                     Options(listOf("基础光线","曲线","高级影调"),sub){sub=it}

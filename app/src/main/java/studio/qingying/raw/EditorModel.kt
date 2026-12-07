@@ -152,24 +152,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 val loaded = withContext(Dispatchers.IO) {
-                    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "原始照片"
-                    val file = File.createTempFile("rawstudio-", ".image", cache)
-                    staged = file
-                    val stream = resolver.openInputStream(uri) ?: throw IOException("文件不可读取")
-                    stream.use { from ->
-                        file.outputStream().use { to ->
-                            val buffer = ByteArray(128 * 1024)
-                            var bytes = 0L
-                            while (true) {
-                                val size = from.read(buffer)
-                                if (size < 0) break
-                                bytes += size
-                                if (bytes > 256L * 1024 * 1024) throw IOException("照片文件超过 256 MB")
-                                to.write(buffer, 0, size)
-                            }
-                        }
-                    }
+                    val (name,file)=stagePhoto(uri)
+                    staged=file
                     val start = System.nanoTime()
                     val photo = PhotoFile.identify(file, name)
                     val frame = photo.preview()
@@ -204,6 +188,92 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 staged?.delete()
                 busy = false
             }
+        }
+    }
+
+    private fun stagePhoto(uri: Uri):Pair<String,File> {
+        val name=resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)
+            ?.use { if(it.moveToFirst()) it.getString(0) else null } ?: "原始照片"
+        val file=File.createTempFile("rawstudio-", ".image",cache)
+        try {
+            val stream=resolver.openInputStream(uri) ?: throw IOException("文件不可读取")
+            stream.use { from ->
+                file.outputStream().use { to ->
+                    val buffer=ByteArray(128*1024)
+                    var bytes=0L
+                    while(true) {
+                        val size=from.read(buffer)
+                        if(size<0) break
+                        bytes+=size
+                        if(bytes>256L*1024*1024) throw IOException("照片文件超过 256 MB")
+                        to.write(buffer,0,size)
+                    }
+                }
+            }
+            return name to file
+        } catch(error:Exception) {
+            file.delete()
+            throw error
+        }
+    }
+
+    private fun readTransient(uri:Uri):Pair<String,Proxy> {
+        val (name,file)=stagePhoto(uri)
+        try { return name to PhotoFile.identify(file,name).preview().reduced(420) }
+        finally { file.delete() }
+    }
+
+    var reference by mutableStateOf<Pair<String,Proxy>?>(null)
+        private set
+
+    fun loadReference(uri:Uri) {
+        if(busy) return
+        busy=true
+        status="正在读取参考照片…"
+        viewModelScope.launch {
+            try {
+                reference=withContext(Dispatchers.IO) { readTransient(uri) }
+                status=""
+            } catch(e:CancellationException){throw e} catch(e:Exception){status="无法打开参考照片 · ${e.localizedMessage}"}
+            finally {busy=false}
+        }
+    }
+
+    fun clearReference() { reference=null; preview(null) }
+
+    fun matchGroup(uris:List<Uri>,amount:Float,skin:Float,structure:Float,light:Boolean,color:Boolean) {
+        val current=proxy ?: return
+        val targets=uris.distinct().filter {it!=source}
+        if(busy || targets.isEmpty() || (!light&&!color)) return
+        val base=edits
+        busy=true
+        status="正在逐张匹配组图…"
+        viewModelScope.launch {
+            try {
+                val results=withContext(Dispatchers.IO) {
+                    val target=PhotoStyle.inspect(current,base)
+                    targets.map { uri ->
+                        val result=runCatching {
+                            resolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            val (_,frame)=readTransient(uri)
+                            val existing=store.getString(uri.toString(),null)?.let {Edits.read(it)} ?: Edits()
+                            val estimate=PhotoStyle.match(existing,PhotoStyle.inspect(frame,existing),target,amount,skin,structure,light,color)
+                            uri to estimate
+                        }
+                        result.exceptionOrNull()?.let {if(it is CancellationException) throw it}
+                        result
+                    }
+                }
+                val stored=store.edit()
+                var matched=0
+                for(result in results) result.getOrNull()?.let { (uri,edit) ->
+                    stored.putString(uri.toString(),edit.json().toString())
+                    matched++
+                }
+                stored.apply()
+                status="匹配完成 · ${matched}/${targets.size}"
+            } catch(e:CancellationException){throw e} catch(e:Exception){status="无法匹配组图 · ${e.localizedMessage}"}
+            finally {busy=false}
         }
     }
 
