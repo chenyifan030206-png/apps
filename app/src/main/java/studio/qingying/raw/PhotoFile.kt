@@ -24,7 +24,7 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int): IntArray {
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
-            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality)
+            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.pro.renderPayload())
         return if (kind == ANDROID) withBitmap(null, ::write) else write(null)
     }
 

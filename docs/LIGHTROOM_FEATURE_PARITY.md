@@ -1,0 +1,22 @@
+# 功能对照与验收
+
+状态使用 NOT_STARTED、IN_PROGRESS、IMPLEMENTED、TESTED、BLOCKED。TESTED 仅用于已经在普通照片及 RAW 上产生像素变化并通过原尺寸导出的功能。设备性能与界面验收单独记录。
+
+| Lightroom 对应模块 | 状态 | 清影算法和界面 | 普通照片 / RAW | 预览及输出测试 | 性能和限制 |
+| --- | --- | --- | --- | --- | --- |
+| 光线 | TESTED | 线性曝光 −5 至 +5 EV，基础对比、阴影、高光和不同亮度门控的白色、黑色 | 两类 | 专业管线 PNG 对照及控件响应 | 未测真机帧率 |
+| 影调范围、曲线 | TESTED | 五通道分段线性、四区参数曲线、压缩、直方图、触控增删改 | 两类 | 曲线参与完整专业管线输出，状态往返 | 单项设备操作待验收 |
+| 色彩混合、黑白、点颜色 | IMPLEMENTED | 八色平滑窗口、OKLab、黑白权重，点颜色范围和反选 | 两类 | HSL 参与组合导出 | 直接取色、范围覆盖和逐工具验收待补 |
+| 色彩分级 | TESTED | 四个 OKLab 色轮、三向界面、混合和平衡、肤色及亮部保护 | 两类 | 与完整管线一起验证输出 | 真机拖动响应未测 |
+| 纹理、清晰度、去朦胧 | TESTED | 多尺度边缘感知、独立中尺度亮度带和有效暗分量雾幕估计 | 两类 | 各工具代理变化及组合导出 | 极限参数与实景矩阵不足 |
+| 效果与颗粒 | TESTED | 暗角、程序噪声、软光、Bloom、Halation、褪色和柔焦 | 两类 | 颗粒确定性及组合导出 | 逐效果极限和跨分辨率标定待测 |
+| 细节 | TESTED | 边缘加权局部锐化、亮度和色度分支独立 | 两类 | 锐化和降噪各自变更及组合导出 | 100%查看、RAW域AI降噪未实现 |
+| 自动 | IMPLEMENTED | 六个统计策略、可编辑参数、强度与分组接受 | 两类 | 合成明暗输入响应和持久化测试 | 主体及天空模型待验证 |
+| 预设与历史快照 | NOT_STARTED | 见后续提交 | 两类 | 待运行 | — |
+| 手动蒙版、AI蒙版 | NOT_STARTED | — | — | — | — |
+| 修复、人像、深度、镜头校正 | NOT_STARTED | — | — | — | — |
+| 自由几何、参考图、意图及同步 | NOT_STARTED | — | — | — | — |
+| P3、Adobe RGB、HDR 显示及导出 | NOT_STARTED | 既有 sRGB/ICC 输出和场景工作空间 | 两类 | 原格式回归保留 | HDR 需要支持的设备与编码路径 |
+| GPU、多级预览和导出 | IN_PROGRESS | 基础调整保持现有 GLES，专业调整在共用 CPU 路径执行 | 两类 | Research APK 路径已通 | 专业 GPU、纹理缓存和真机 P95 待测 |
+
+技术参考包括 [Adobe 光线工具](https://helpx.adobe.com/lightroom/mobile/adjust-light-and-color/adjust-light-in-photos.html)、[darktable 影调均衡器](https://docs.darktable.org/usermanual/development/en/module-reference/processing-modules/tone-equalizer/)、[色彩均衡器](https://docs.darktable.org/usermanual/development/en/module-reference/processing-modules/color-equalizer/) 和 [色彩平衡 RGB](https://docs.darktable.org/usermanual/development/en/module-reference/processing-modules/color-balance-rgb/)。

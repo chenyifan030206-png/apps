@@ -4,12 +4,14 @@
 #include <png.h>
 #include <setjmp.h>
 #include "raster.hpp"
+#include "professional.hpp"
 
 namespace rawstudio {
 struct Crop { int x, y, w, h; };
 struct Parameters {
     float ev, warmth, tint, contrast, shadows, highlights;
     int crop;
+    std::vector<float> pro;
 };
 
 inline Crop centered_crop(int w, int h, int mode) {
@@ -28,18 +30,29 @@ template<class Frame>
 class OutputImage {
 public:
     OutputImage(const Frame& frame, const Parameters& edits)
-        : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)),
+        : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
           crop(centered_crop(frame.width, frame.height, edits.crop)), alpha(frame.has_alpha) {}
     Pixel pixel(int x, int y) const {
-        auto p = frame_.pixel(crop.x + x, crop.y + y);
-        p.rgb = display_linear(multiply(matrix_, p.rgb), edits_.contrast, edits_.shadows,
-            edits_.highlights, frame_.scene_referred);
+        const int sx = crop.x + x, sy = crop.y + y;
+        const auto transform = [&](int ix, int iy) {
+            auto p = frame_.pixel(ix, iy);
+            p.rgb = display_linear(multiply(matrix_, p.rgb), edits_.contrast, edits_.shadows,
+                edits_.highlights, frame_.scene_referred);
+            return p;
+        };
+        auto p = transform(sx, sy);
+        if (processor_.active()) {
+            p.rgb = processor_.apply(p.rgb, sx, sy, frame_.width, frame_.height,
+                (x+.5f)/crop.w, (y+.5f)/crop.h,
+                [&](int ix,int iy){ return transform(ix,iy).rgb; });
+        }
         return p;
     }
 private:
     const Frame& frame_;
     Parameters edits_;
     Matrix matrix_;
+    professional::Processor processor_;
 public:
     const Crop crop;
     const bool alpha;

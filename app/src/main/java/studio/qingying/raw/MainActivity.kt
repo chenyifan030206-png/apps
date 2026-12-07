@@ -14,6 +14,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -78,7 +80,7 @@ private fun Studio(model: EditorModel) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("清影 RAW Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("清影 Photo Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 if (frame != null) Text(model.title, maxLines = 1, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
             }
@@ -160,7 +162,7 @@ private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
     }
     var fallback by remember { mutableStateOf(!supportsGl) }
     Box(modifier.background(canvas)) {
-        if (!fallback) {
+        if (!fallback && edits.pro == Pros()) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
                 GpuPreview(it) { fallback = true }.also { view ->
@@ -179,9 +181,11 @@ private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
         } else {
             val bitmap by produceState<Bitmap?>(null, frame, edits) {
                 value = withContext(Dispatchers.Default) {
-                    val rendered = edits.cpuPreview(frame)
-                    val (w, h) = cropSize(frame.width, frame.height, edits.crop)
-                    Bitmap.createBitmap(rendered, (frame.width - w) / 2, (frame.height - h) / 2, w, h)
+                    if (edits.pro != Pros()) edits.professionalPreview(frame) else {
+                        val rendered = edits.cpuPreview(frame)
+                        val (w,h) = cropSize(frame.width,frame.height,edits.crop)
+                        Bitmap.createBitmap(rendered, (frame.width-w)/2,(frame.height-h)/2,w,h)
+                    }
                 }
             }
             bitmap?.let { Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
@@ -200,7 +204,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
     }
     Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            listOf("光线", "白平衡", "裁剪").forEachIndexed { index, label ->
+            listOf("自动", "光线", "颜色", "效果", "细节", "裁剪").forEachIndexed { index, label ->
                 FilterChip(page == index, { model.finishEdit(); page = index }, label = { Text(label) })
                 Spacer(Modifier.width(6.dp))
             }
@@ -210,20 +214,53 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
         HorizontalDivider(color = colors.outline.copy(alpha = .35f))
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             when (page) {
-                0 -> {
-                    EditSlider("曝光", e.ev, -4f..4f, !model.busy, " EV", { model.update(e.copy(ev = it)) }, model::finishEdit)
-                    EditSlider("对比度", e.contrast, -1f..1f, !model.busy, "", { model.update(e.copy(contrast = it)) }, model::finishEdit)
-                    EditSlider("阴影", e.shadows, -1f..1f, !model.busy, "", { model.update(e.copy(shadows = it)) }, model::finishEdit)
-                    EditSlider("高光", e.highlights, -1f..1f, !model.busy, "", { model.update(e.copy(highlights = it)) }, model::finishEdit)
-                }
+                0 -> SmartPanel(model)
                 1 -> {
-                    EditSlider("暖冷", e.warmth, -1f..1f, !model.busy, "", { model.update(e.copy(warmth = it)) }, model::finishEdit)
-                    EditSlider("色调", e.tint, -1f..1f, !model.busy, "", { model.update(e.copy(tint = it)) }, model::finishEdit)
-                    model.proxy?.let { Text(if (it.camera.isBlank()) model.inputFormat else "${it.camera} · ISO ${it.iso.toInt()}",
-                        Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall) }
+                    var sub by remember { mutableIntStateOf(0) }
+                    Options(listOf("基础光线","曲线","高级影调"),sub){sub=it}
+                    when(sub) {
+                        0 -> {
+                            EditSlider("曝光", e.ev, -5f..5f, !model.busy, " EV", { model.update(model.edits.copy(ev = it)) }, model::finishEdit)
+                            EditSlider("对比度", e.contrast, -1f..1f, !model.busy, "", { model.update(model.edits.copy(contrast = it)) }, model::finishEdit)
+                            EditSlider("阴影", e.shadows, -1f..1f, !model.busy, "", { model.update(model.edits.copy(shadows = it)) }, model::finishEdit)
+                            EditSlider("高光", e.highlights, -1f..1f, !model.busy, "", { model.update(model.edits.copy(highlights = it)) }, model::finishEdit)
+                            ControlList(model,listOf(Control.Whites,Control.Blacks))
+                        }
+                        1 -> CurvesPanel(model)
+                        2 -> ControlList(model,listOf(Control.Compression,Control.ToneShadows,Control.ToneDarks,Control.ToneLights,Control.ToneHighlights))
+                    }
                 }
-                else -> Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 10.dp),
+                2 -> {
+                    var sub by remember { mutableIntStateOf(0) }
+                    Options(listOf("基础颜色","色彩混合","点颜色","色彩分级","黑白混合器"),sub){sub=it}
+                    when(sub) {
+                        0 -> {
+                            EditSlider("色温", e.warmth, -1f..1f, !model.busy, "", { model.update(model.edits.copy(warmth = it)) }, model::finishEdit)
+                            EditSlider("色调", e.tint, -1f..1f, !model.busy, "", { model.update(model.edits.copy(tint = it)) }, model::finishEdit)
+                            val stats=rememberStats(model.proxy,Edits())
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                TextButton(enabled=stats!=null,onClick={ if(stats!=null) {
+                                    val auto=SmartAdjustEngine.propose(stats,SmartMode.Natural)
+                                    commit(model.edits.copy(warmth=auto.warmth,tint=auto.tint))
+                                } }) { Text("自动白平衡") }
+                                TextButton(onClick={commit(model.edits.copy(warmth=0f,tint=0f))}) { Text("拍摄时白平衡") }
+                            }
+                            ControlList(model,listOf(Control.Vibrance,Control.Saturation))
+                            model.proxy?.let { Text(if (it.camera.isBlank()) model.inputFormat else "${it.camera} · ISO ${it.iso.toInt()}",
+                                Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                        }
+                        1 -> MixerPanel(model,false)
+                        2 -> ControlList(model,listOf(Control.PointHue,Control.PointChroma,Control.PointLuma,Control.PointWidth,Control.PointSoft,Control.PointShift,Control.PointSat,Control.PointLight,Control.PointExclude))
+                        3 -> GradePanel(model)
+                        4 -> MixerPanel(model,true)
+                    }
+                }
+                3 -> ControlList(model,listOf(Control.Texture,Control.Clarity,Control.Dehaze,Control.Vignette,Control.Midpoint,
+                    Control.Roundness,Control.Feather,Control.VignetteProtect,Control.Grain,Control.GrainSize,Control.Roughness,Control.GrainColor,
+                    Control.GrainShadow,Control.GrainMid,Control.GrainLight,Control.GrainSeed,Control.SoftLight,Control.Bloom,Control.Halation,Control.Fade,Control.SoftFocus))
+                4 -> ControlList(model,listOf(Control.Sharpen,Control.Radius,Control.Detail,Control.SharpenMask,Control.EdgeProtection,
+                    Control.Denoise,Control.NoiseDetail,Control.NoiseContrast,Control.ChromaNoise,Control.ChromaDetail,Control.ChromaSmooth))
+                5 -> Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("原始", "1:1", "4:5", "16:9").forEachIndexed { index, name ->
                         FilterChip(e.crop == index, { commit(e.copy(crop = index)) },
@@ -242,11 +279,11 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
 }
 
 @Composable
-private fun EditSlider(label: String, current: Float, range: ClosedFloatingPointRange<Float>,
-                       enabled: Boolean, unit: String, update: (Float) -> Unit, finish: () -> Unit) {
+internal fun EditSlider(label: String, current: Float, range: ClosedFloatingPointRange<Float>,
+                       enabled: Boolean, unit: String, update: (Float) -> Unit, finish: () -> Unit, reset: Float = 0f) {
     var input by remember { mutableStateOf<String?>(null) }
     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(63.dp), style = MaterialTheme.typography.bodyMedium)
+        Text(label, Modifier.width(87.dp), style = MaterialTheme.typography.bodyMedium)
         Slider(current, update, Modifier.weight(1f), enabled = enabled, valueRange = range, onValueChangeFinished = finish)
         TextButton(onClick = { input = current.decimals() }, enabled = enabled,
             modifier = Modifier.width(91.dp)) { Text(current.decimals() + unit, maxLines = 1) }
@@ -262,6 +299,9 @@ private fun EditSlider(label: String, current: Float, range: ClosedFloatingPoint
                     if (number != null) { update(number); finish(); input = null }
                 }) { Text("应用") }
             },
-            dismissButton = { TextButton(onClick = { input = null }) { Text("取消") } })
+            dismissButton = {
+                TextButton(onClick = { update(reset); finish(); input = null }) { Text("归位") }
+                TextButton(onClick = { input = null }) { Text("取消") }
+            })
     }
 }

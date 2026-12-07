@@ -26,10 +26,11 @@ data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camer
 data class Edits(
     val ev: Float = 0f, val warmth: Float = 0f, val tint: Float = 0f,
     val contrast: Float = 0f, val shadows: Float = 0f, val highlights: Float = 0f,
-    val crop: Int = 0
+    val crop: Int = 0,
+    val pro: Pros = Pros()
 ) {
     fun json() = JSONObject().apply {
-        put("version", 1)
+        put("version", 2)
         put("ev", ev.toDouble())
         put("warmth", warmth.toDouble())
         put("tint", tint.toDouble())
@@ -37,20 +38,21 @@ data class Edits(
         put("shadows", shadows.toDouble())
         put("highlights", highlights.toDouble())
         put("crop", crop)
+        if (pro != Pros()) put("pro", pro.json())
     }
 
     companion object {
         fun read(encoded: String): Edits {
             val json = JSONObject(encoded)
-            require(json.getInt("version") == 1)
+            require(json.getInt("version") in 1..2)
             fun value(name: String, range: ClosedFloatingPointRange<Float>): Float {
                 val value = json.getDouble(name).toFloat()
                 require(value.isFinite() && value in range)
                 return value
             }
-            return Edits(value("ev", -4f..4f), value("warmth", -1f..1f), value("tint", -1f..1f),
+            return Edits(value("ev", -5f..5f), value("warmth", -1f..1f), value("tint", -1f..1f),
                 value("contrast", -1f..1f), value("shadows", -1f..1f), value("highlights", -1f..1f),
-                json.getInt("crop").also { require(it in 0..3) })
+                json.getInt("crop").also { require(it in 0..3) }, Pros.read(json.optJSONObject("pro")))
         }
     }
 }
@@ -63,7 +65,10 @@ internal object NativeRaw {
     external fun filePreview(path: String, kind: Int): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?): IntArray
+    external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
+                                    ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
+                                    highlights: Float, crop: Int, pro: FloatArray?): IntArray
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -254,6 +259,12 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
     val pixels = NativeRaw.renderCpu(proxy.rgb, ev, warmth, tint, contrast, shadows, highlights, proxy.alpha, proxy.sceneReferred)
     return Bitmap.createBitmap(pixels, proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
+}
+
+internal fun Edits.professionalPreview(proxy: Proxy): Bitmap {
+    val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
+        ev, warmth, tint, contrast, shadows, highlights, crop, pro.renderPayload())
+    return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 
 internal fun Float.decimals(places: Int = 2) = String.format(Locale.ROOT, "%.${places}f", this)

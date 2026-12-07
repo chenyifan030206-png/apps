@@ -158,6 +158,23 @@ jobject make_proxy(JNIEnv* env, const Frame& frame, const char* camera = "", flo
     return env->NewObject(cls, ctor, width, height, data, env->NewStringUTF(camera), iso, opacity, jboolean(frame.scene_referred));
 }
 
+std::vector<float> copy_floats(JNIEnv* env, jfloatArray input) {
+    if (!input) return {};
+    std::vector<float> result(env->GetArrayLength(input));
+    if (!result.empty()) env->GetFloatArrayRegion(input,0,jsize(result.size()),result.data());
+    return result;
+}
+
+struct PreviewFrame {
+    std::vector<float> rgb, opacity;
+    int width, height;
+    bool scene_referred, has_alpha;
+    Pixel pixel(int x, int y) const {
+        const size_t index = size_t(y)*width+x;
+        return {{rgb[index*3],rgb[index*3+1],rgb[index*3+2]},has_alpha?opacity[index]:1.f};
+    }
+};
+
 template<class Frame>
 jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path,
                         const Parameters& edits, int codec, int quality) {
@@ -260,11 +277,11 @@ Java_studio_qingying_raw_NativeRaw_renderCpu(JNIEnv* env, jobject, jfloatArray d
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
         jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro) {
     return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
-        const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop};
+        const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop, copy_floats(env,pro)};
         if (codec < 0 || codec > 2) throw std::runtime_error("未知的导出格式");
         switch (kind) {
             case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality);
@@ -276,5 +293,34 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
             case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality);
             default: throw std::runtime_error("未知的源照片格式");
         }
+    });
+}
+
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
+        jint width, jint height, jboolean scene_referred, jfloat ev, jfloat warmth, jfloat tint,
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro) {
+    return guarded<jintArray>(env,[&] {
+        check_size(width,height);
+        PreviewFrame frame{copy_floats(env,rgb),copy_floats(env,alpha),width,height,bool(scene_referred),alpha!=nullptr};
+        if (frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
+            throw std::runtime_error("预览输入尺寸无效");
+        Parameters edits{ev,warmth,tint,contrast,shadows,highlights,crop,copy_floats(env,pro)};
+        const OutputImage<PreviewFrame> output(frame,edits);
+        const auto& area=output.crop;
+        const float scale=std::min(1.f,850.f/std::max(area.w,area.h));
+        const int w=std::max(1,int(std::lround(area.w*scale)));
+        const int h=std::max(1,int(std::lround(area.h*scale)));
+        std::vector<jint> pixels(size_t(w)*h+2);
+        pixels[0]=w; pixels[1]=h;
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            const auto p=output.pixel((2*x+1)*area.w/(2*w),(2*y+1)*area.h/(2*h));
+            const auto v=preview_over_white(p.rgb,p.alpha);
+            pixels[2+size_t(y)*w+x]=static_cast<jint>(0xff000000u|(encode(v[0])<<16)|(encode(v[1])<<8)|encode(v[2]));
+        }
+        const auto a=env->NewIntArray(jsize(pixels.size()));
+        if(a) env->SetIntArrayRegion(a,0,jsize(pixels.size()),pixels.data());
+        return a;
     });
 }
