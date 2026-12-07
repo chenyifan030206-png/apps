@@ -12,4 +12,4 @@
 
 6867 的 RAW 子 IFD 存储平面为 7168 × 5120，首个 RAW tile 的压缩标记为 `FF C3`。以 Sony EXIF DefaultCropSize 作为原尺寸导出断言。五份样本在 [raw.pixls.us](https://raw.pixls.us/) 标为 CC0。样本哈希锁定在 `scripts/fetch-fixtures.py`。
 
-尚待真实文件验证的条件包括 Lossless Compressed M/S、竖拍、不同 ISO/曝光/白平衡组合，以及 DNG、NEF、CR2、CR3、RAF、RW2、ORF 和普通图片。Sony 对尺寸和 APS-C 的组合规定见 [Sony ILCE-7CM2 RAW File Type](https://helpguide.sony.net/ilc/2360/v1/en/contents/0404I_raw_file_type.html)。
+尚待真实文件验证的条件包括 Lossless Compressed M/S、竖拍、不同 ISO/曝光/白平衡组合。其他品牌 RAW 与普通照片见[照片格式兼容矩阵](PHOTO_FORMATS.md)。Sony 对尺寸和 APS-C 的组合规定见 [Sony ILCE-7CM2 RAW File Type](https://helpguide.sony.net/ilc/2360/v1/en/contents/0404I_raw_file_type.html)。

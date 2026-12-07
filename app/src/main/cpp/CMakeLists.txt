@@ -34,8 +34,11 @@ add_library(jpeg_static STATIC IMPORTED)
 set_target_properties(jpeg_static PROPERTIES IMPORTED_LOCATION "${jpeg_build}/libjpeg.a")
 add_dependencies(jpeg_static jpeg_project)
 
-add_library(qingying SHARED bridge.cpp)
+include("${CMAKE_CURRENT_LIST_DIR}/photo-codecs.cmake")
+
+add_library(qingying SHARED bridge.cpp legacy.cpp)
 target_compile_features(qingying PRIVATE cxx_std_17)
 target_compile_options(qingying PRIVATE -O2 -Wall -Wextra -fvisibility=hidden)
-target_include_directories(qingying PRIVATE "${jpeg}/src" "${jpeg_build}")
-target_link_libraries(qingying PRIVATE raw jpeg_static)
+target_include_directories(qingying PRIVATE "${jpeg}/src" "${jpeg_build}" "${RAW_DEPENDENCIES}/stb"
+    "${RAW_DEPENDENCIES}/openjpeg/src/lib/openjp2" "${CMAKE_CURRENT_BINARY_DIR}/openjpeg/src/lib/openjp2")
+target_link_libraries(qingying PRIVATE raw tiff_static jpeg_static png_static lcms2 openjp2 jxl_dec jnigraphics z)

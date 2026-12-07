@@ -7,7 +7,7 @@
 - 实际浅克隆固定提交 `1ceae7f06bb84ad818fc36c9b2c423a9b42ce9f2`。Windows 源码 `assembleDebug -PcalibrawAbis=arm64-v8a` 进入 `configureCMakeDebug[arm64-v8a]`，在 `find_program(CALIBRAW_MAKE_EXECUTABLE NAMES gmake make REQUIRED)` 处失败。转到 WSL 后，ARM64 CMake 配置已通过并生成 LibRaw、libiconv、libcharset 与 zlib 静态库。此次尚未生成 CalibRaw 源码 Debug APK。Linux 重试在 CMake 原生依赖阶段处理 ONNX Runtime，Rust 依赖同步已开始。
 - 下载官方 [CalibRaw v1.5.1](https://github.com/Duecki1/CalibRaw/releases/tag/v1.5.1) ARM64 APK，模拟器通过 ABI 转译安装。4 KB 和 16 KB x86_64 模拟器上的启动均在 `android-activity 0.6.1` 的 `src/init.rs:277` 报 `Failed to get Application instance: JavaException` 并原生退出。此环境无法用 CalibRaw 完成 RAW 导入或导出。
 
-## 清影独立研究 APK
+## 清影 0.1 独立研究 APK
 
 - `:app:assembleDebug` 和 `:app:assembleDebugAndroidTest` 构建通过。应用和测试 APK 安装通过。
 - Android 仪器化测试 **3 项通过**，覆盖 +1 EV / −2 EV 线性倍率、相对暖冷和色调矩阵、中性色阶、暗部边界与高光软肩、参数 JSON 往返与非法参数、损坏输入、五份真实 A7C II 文件传感器解码与修改、JPEG 编码和尺寸、居中方形裁剪、原始 SHA-256 保持不变。
@@ -22,4 +22,15 @@
 ```text
 adb shell "am instrument -w --user 0 -e samples 6865.ARW,6866.ARW,6867.ARW,6868.ARW,6869.ARW studio.qingying.raw.test/androidx.test.runner.AndroidJUnitRunner"
 adb logcat -d -s RawStudioTest:I
+```
+
+## 清影 0.2 多格式回归
+
+- 4 KB 与 16 KB 的 Android 15 x86_64 模拟器各通过 6 项测试，覆盖 19 份普通图档和 14 份相机 RAW。另验证真实 JPEG 的 SAF 导入、曝光修改及 7008 × 4672 PNG 导出。
+- 实施中发现 Fuji Super CCD 的行宽会在 LibRaw 几何校正后改变。更新为校正后的行宽后，使用同一份 FinePix S5000 RAF 验证预览和 JPEG 导出。
+- 0.2 APK 通过签名与 ZIP/ELF 16 KB 对齐检查。样本与限制见[照片格式兼容矩阵](PHOTO_FORMATS.md)。
+
+```text
+adb shell "am instrument -w --user 0 -e class studio.qingying.raw.PhotoFormatAcceptanceTest,studio.qingying.raw.RawAcceptanceTest -e samples 6865.ARW,6866.ARW,6867.ARW,6868.ARW,6869.ARW -e moreRaw 131.CR2,4659.CR3,2239.PEF,2726.RAF,3668.SRW,5227.NEF,5424.ORF,7008.RW2,7317.DNG studio.qingying.raw.test/androidx.test.runner.AndroidJUnitRunner"
+adb logcat -d -s PhotoFormatsTest:I RawStudioTest:I
 ```

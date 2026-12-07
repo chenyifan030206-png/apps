@@ -4,4 +4,5 @@
 2. 取 LibRaw 输出的 16 位相机通道，利用 `rgb_cam` 映射到线性 sRGB 基，再经 XYZ D65 进入线性 Rec.2020。FP32 矩阵保留负值及超过 1 的工作值。LibRaw 去马赛克前相机通道使用 16 位整数，仍受其归一化与裁切限制。
 3. 以相机白平衡为起点，通过 XYZ / Bradford LMS 做相对暖冷与绿品红调整。滑杆采用相对量，尚未标定色温 Kelvin 或双光源相机输入配置。线性曝光倍率为 `2^EV`。
 4. 转换到线性 sRGB，亮度函数作用于阴影、高光和对比度，软肩压高光，保持亮度并沿中性轴压缩出界的色度。使用标准 sRGB 分段 OETF。GLSL 和 CPU 维持相同运算顺序，矩阵由 JNI 共用。FP32 代理和可重复 CPU 参考可用于后续误差校验。
-5. 输出 8 位 JPEG，使用 sRGB 编码值。当前 JPEG 不嵌 ICC、EXIF 或 GPS。无原尺寸 GPU 处理、独立相机 ICC、ΔE00 标定或 FP16 路径。
+5. 普通照片先转换到扩展 sRGB 或按输入配置转换到 sRGB，再线性化进入同一个 Rec.2020 工作空间。普通显示参照输入在默认设置下保持原有亮度，RAW 与 Radiance HDR 使用高光软肩。Android 解码器处理受支持的嵌入色彩配置，TIFF、JPEG XL 和 JPEG 2000 支持兼容的 RGB/灰度 ICC。
+6. 导出 JPEG、PNG 或 16 位 TIFF。JPEG 和 TIFF 嵌入 sRGB ICC，PNG 写入 sRGB 标记。PNG 与 TIFF 保留支持的透明度，JPEG 将透明内容合成在白底。导出继续采用 CPU，EXIF、GPS 和独立相机 ICC 标定待实现。

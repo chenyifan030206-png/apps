@@ -1,0 +1,8 @@
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_TGA
+#define STBI_ONLY_PNM
+#define STBI_ONLY_PSD
+#define STBI_ONLY_HDR
+#define STBI_ONLY_PIC
+#define STBI_MAX_DIMENSIONS 45000000
+#include "stb_image.h"

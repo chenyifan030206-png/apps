@@ -4,8 +4,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <setjmp.h>
-#include <jpeglib.h>
+#include "encode.hpp"
+#include "legacy.hpp"
+#include "modern.hpp"
 #include <libraw/libraw.h>
 #include "color.hpp"
 
@@ -13,17 +14,13 @@ namespace {
 using namespace rawstudio;
 constexpr int proxy_edge = 1400;
 
-struct Crop { int x, y, w, h; };
-
 class RawFrame {
 public:
     explicit RawFrame(const char* path, bool proxy) {
         check(raw_.open_file(path));
         const auto& image = raw_.imgdata;
-        if (!image.idata.filters || image.idata.colors != 3)
-            throw std::runtime_error("需要三通道 CFA RAW 文件");
-        const size_t pixels = size_t(image.sizes.raw_width) * image.sizes.raw_height;
-        if (pixels > 45000000) throw std::runtime_error("此研究版本最多处理 4500 万原始像素");
+        if (!image.idata.raw_count) throw std::runtime_error("无法识别或解码相机 RAW");
+        check_size(image.sizes.raw_width, image.sizes.raw_height);
         auto& params = raw_.imgdata.params;
         params.use_camera_wb = 1;
         params.use_auto_wb = 0;
@@ -48,7 +45,6 @@ public:
         check(raw_.unpack());
         check(raw_.dcraw_process());
         auto& s = image.sizes;
-        stride_ = s.iwidth;
         source_width_ = s.width;
         source_height_ = s.height;
         flip_ = s.flip;
@@ -56,23 +52,37 @@ public:
         height = flip_ & 4 ? source_width_ : source_height_;
         if (!image.image || width == 0 || height == 0)
             throw std::runtime_error("RAW 解码结果为空");
+        channels_ = image.idata.colors;
+        if (channels_ != 1 && channels_ != 3 && channels_ != 4)
+            throw std::runtime_error("此相机 RAW 的通道布局暂不兼容");
         Matrix camera_to_srgb{};
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c)
                 camera_to_srgb[r][c] = image.color.rgb_cam[r][c];
-        camera_to_working_ = multiply(multiply(xyz_to_rec2020, srgb_to_xyz), camera_to_srgb);
+        const auto to_working = multiply(xyz_to_rec2020, srgb_to_xyz);
+        camera_to_working_ = multiply(to_working, camera_to_srgb);
+        fourth_ = multiply(to_working, Rgb{image.color.rgb_cam[0][3], image.color.rgb_cam[1][3], image.color.rgb_cam[2][3]});
     }
 
-    Rgb pixel(int x, int y) const {
+    Pixel pixel(int x, int y) const {
         if (flip_ & 4) std::swap(x, y);
         if (flip_ & 2) y = source_height_ - 1 - y;
         if (flip_ & 1) x = source_width_ - 1 - x;
-        const auto& p = raw_.imgdata.image[size_t(y) * stride_ + x];
-        return multiply(camera_to_working_, Rgb{p[0] / 65535.f, p[1] / 65535.f, p[2] / 65535.f});
+        const auto& p = raw_.imgdata.image[size_t(y) * source_width_ + x];
+        if (channels_ == 1) {
+            const float value = p[0] / 65535.f;
+            return {{value, value, value}};
+        }
+        auto rgb = multiply(camera_to_working_, Rgb{p[0] / 65535.f, p[1] / 65535.f, p[2] / 65535.f});
+        if (channels_ == 4)
+            for (int c = 0; c < 3; ++c) rgb[c] += fourth_[c] * p[3] / 65535.f;
+        return {rgb};
     }
 
     const libraw_data_t& metadata() const { return raw_.imgdata; }
     int width{}, height{};
+    static constexpr bool has_alpha = false;
+    static constexpr bool scene_referred = true;
 
 private:
     static void check(int status) {
@@ -80,60 +90,10 @@ private:
     }
     LibRaw raw_;
     Matrix camera_to_working_{};
-    int stride_{}, source_width_{}, source_height_{}, flip_{};
+    Rgb fourth_{};
+    int channels_{};
+    int source_width_{}, source_height_{}, flip_{};
 };
-
-struct Parameters {
-    float ev, warmth, tint, contrast, shadows, highlights;
-    int crop;
-};
-
-Crop centered_crop(int w, int h, int mode) {
-    const float ratio = mode == 1 ? 1.f : mode == 2 ? 4.f / 5.f : mode == 3 ? 16.f / 9.f : 0.f;
-    const int cw = ratio > 0 ? std::min(w, std::max(1, int(std::lround(h * ratio)))) : w;
-    const int ch = ratio > 0 ? std::min(h, std::max(1, int(std::lround(w / ratio)))) : h;
-    return {(w - cw) / 2, (h - ch) / 2, cw, ch};
-}
-
-struct JpegError { jpeg_error_mgr base; jmp_buf jump; };
-void jpeg_failure(j_common_ptr c) {
-    longjmp(reinterpret_cast<JpegError*>(c->err)->jump, 1);
-}
-
-bool write_jpeg(const RawFrame& frame, FILE* file, const Parameters& p, int quality) {
-    const auto crop = centered_crop(frame.width, frame.height, p.crop);
-    const auto m = display_matrix(p.ev, p.warmth, p.tint);
-    std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
-    auto codec = std::make_unique<jpeg_compress_struct>();
-    JpegError error{};
-    codec->err = jpeg_std_error(&error.base);
-    error.base.error_exit = jpeg_failure;
-    if (setjmp(error.jump)) {
-        jpeg_destroy_compress(codec.get());
-        return false;
-    }
-    jpeg_create_compress(codec.get());
-    jpeg_stdio_dest(codec.get(), file);
-    codec->image_width = crop.w;
-    codec->image_height = crop.h;
-    codec->input_components = 3;
-    codec->in_color_space = JCS_RGB;
-    jpeg_set_defaults(codec.get());
-    jpeg_set_quality(codec.get(), quality, TRUE);
-    jpeg_start_compress(codec.get(), TRUE);
-    while (codec->next_scanline < codec->image_height) {
-        const int y = crop.y + int(codec->next_scanline);
-        for (int x = 0; x < crop.w; ++x) {
-            auto rgb = display_linear(multiply(m, frame.pixel(crop.x + x, y)), p.contrast, p.shadows, p.highlights);
-            for (int c = 0; c < 3; ++c) pixels[3 * x + c] = encode(rgb[c]);
-        }
-        JSAMPROW row = pixels.data();
-        jpeg_write_scanlines(codec.get(), &row, 1);
-    }
-    jpeg_finish_compress(codec.get());
-    jpeg_destroy_compress(codec.get());
-    return !std::ferror(file);
-}
 
 class Utf {
 public:
@@ -157,41 +117,107 @@ T guarded(JNIEnv* env, Fn work) {
         return T{};
     }
 }
+template<class Frame>
+jobject make_proxy(JNIEnv* env, const Frame& frame, const char* camera = "", float iso = 0.f) {
+    const float step = std::max(1.f, std::max(frame.width, frame.height) / float(proxy_edge));
+    const int width = std::max(1, int(std::lround(frame.width / step)));
+    const int height = std::max(1, int(std::lround(frame.height / step)));
+    std::vector<float> pixels(size_t(width) * height * 3);
+    std::vector<float> alpha(frame.has_alpha ? size_t(width) * height : 0);
+    for (int y = 0; y < height; ++y) {
+        const int top = int(int64_t(y) * frame.height / height);
+        const int bottom = int(int64_t(y + 1) * frame.height / height);
+        for (int x = 0; x < width; ++x) {
+            const int left = int(int64_t(x) * frame.width / width);
+            const int right = int(int64_t(x + 1) * frame.width / width);
+            Rgb sum{};
+            float weight = 0.f;
+            for (int sy = top; sy < bottom; ++sy)
+                for (int sx = left; sx < right; ++sx) {
+                    const auto p = frame.pixel(sx, sy);
+                    weight += p.alpha;
+                    for (int c = 0; c < 3; ++c) sum[c] += p.rgb[c] * p.alpha;
+                }
+            const size_t index = size_t(y) * width + x;
+            if (weight > 0.f)
+                for (int c = 0; c < 3; ++c) pixels[index * 3 + c] = sum[c] / weight;
+            if (frame.has_alpha) alpha[index] = weight / float((right - left) * (bottom - top));
+        }
+    }
+    auto data = env->NewFloatArray(jsize(pixels.size()));
+    if (!data) return nullptr;
+    env->SetFloatArrayRegion(data, 0, jsize(pixels.size()), pixels.data());
+    jfloatArray opacity = nullptr;
+    if (frame.has_alpha) {
+        opacity = env->NewFloatArray(jsize(alpha.size()));
+        if (!opacity) return nullptr;
+        env->SetFloatArrayRegion(opacity, 0, jsize(alpha.size()), alpha.data());
+    }
+    const auto cls = env->FindClass("studio/qingying/raw/Proxy");
+    const auto ctor = env->GetMethodID(cls, "<init>", "(II[FLjava/lang/String;F[FZ)V");
+    return env->NewObject(cls, ctor, width, height, data, env->NewStringUTF(camera), iso, opacity, jboolean(frame.scene_referred));
+}
+
+template<class Frame>
+jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path,
+                        const Parameters& edits, int codec, int quality) {
+    const OutputImage<Frame> image(frame, edits);
+    bool ok = false;
+    if (codec == 2) {
+        ok = write_tiff(image, path);
+    } else {
+        using File = std::unique_ptr<FILE, decltype(&fclose)>;
+        File out(std::fopen(path, "wb"), fclose);
+        if (!out) throw std::runtime_error("无法创建导出文件");
+        ok = (codec == 0 ? write_jpeg(image, out.get(), quality) : write_png(image, out.get()))
+            && std::fflush(out.get()) == 0;
+    }
+    if (!ok) throw std::runtime_error("导出文件写入失败");
+    const jint dimensions[]{image.crop.w, image.crop.h};
+    const auto result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, dimensions);
+    return result;
+}
 } // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_studio_qingying_raw_NativeRaw_isRaw(JNIEnv* env, jobject, jstring path) {
+    return guarded<jboolean>(env, [&] {
+        const Utf input(env, path);
+        LibRaw decoder;
+        const int status = decoder.open_file(input.get());
+        return jboolean(status == LIBRAW_SUCCESS && decoder.imgdata.idata.raw_count);
+    });
+}
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_studio_qingying_raw_NativeRaw_decode(JNIEnv* env, jobject, jstring path) {
-    return guarded<jobject>(env, [&]() -> jobject {
+    return guarded<jobject>(env, [&] {
         const Utf input(env, path);
         const RawFrame frame(input.get(), true);
-        const float step = std::max(1.f, std::max(frame.width, frame.height) / float(proxy_edge));
-        const int width = std::max(1, int(std::lround(frame.width / step)));
-        const int height = std::max(1, int(std::lround(frame.height / step)));
-        std::vector<float> pixels(size_t(width) * height * 3);
-        for (int y = 0; y < height; ++y) {
-            const int top = y * frame.height / height;
-            const int bottom = (y + 1) * frame.height / height;
-            for (int x = 0; x < width; ++x) {
-                const int left = x * frame.width / width;
-                const int right = (x + 1) * frame.width / width;
-                Rgb sum{};
-                for (int sy = top; sy < bottom; ++sy)
-                    for (int sx = left; sx < right; ++sx) {
-                        const auto rgb = frame.pixel(sx, sy);
-                        for (int c = 0; c < 3; ++c) sum[c] += rgb[c];
-                    }
-                const float count = float((right - left) * (bottom - top));
-                for (int c = 0; c < 3; ++c) pixels[(size_t(y) * width + x) * 3 + c] = sum[c] / count;
-            }
-        }
-        jfloatArray data = env->NewFloatArray(jsize(pixels.size()));
-        if (!data) return nullptr;
-        env->SetFloatArrayRegion(data, 0, jsize(pixels.size()), pixels.data());
         const auto& meta = frame.metadata();
         const std::string camera = std::string(meta.idata.make) + " " + meta.idata.model;
-        const auto cls = env->FindClass("studio/qingying/raw/Proxy");
-        const auto ctor = env->GetMethodID(cls, "<init>", "(II[FLjava/lang/String;F)V");
-        return env->NewObject(cls, ctor, width, height, data, env->NewStringUTF(camera.c_str()), meta.other.iso_speed);
+        return make_proxy(env, frame, camera.c_str(), meta.other.iso_speed);
+    });
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_studio_qingying_raw_NativeRaw_rasterPreview(JNIEnv* env, jobject, jobject bitmap) {
+    return guarded<jobject>(env, [&] { return make_proxy(env, BitmapFrame(env, bitmap)); });
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_studio_qingying_raw_NativeRaw_filePreview(JNIEnv* env, jobject, jstring path, jint kind) {
+    return guarded<jobject>(env, [&] {
+        const Utf input(env, path);
+        switch (kind) {
+            case 2: return make_proxy(env, TiffFrame(input.get()));
+            case 3: return make_proxy(env, LegacyFrame(input.get()));
+            case 4:
+            case 5: return make_proxy(env, Jpeg2000Frame(input.get(), kind == 5));
+            case 6: return make_proxy(env, JpegXlFrame(input.get()));
+            default: throw std::runtime_error("未知的照片格式");
+        }
     });
 }
 
@@ -205,16 +231,23 @@ Java_studio_qingying_raw_NativeRaw_matrix(JNIEnv* env, jobject, jfloat ev, jfloa
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_renderCpu(JNIEnv* env, jobject, jfloatArray data,
-        jfloat ev, jfloat warmth, jfloat tint, jfloat contrast, jfloat shadows, jfloat highlights) {
+        jfloat ev, jfloat warmth, jfloat tint, jfloat contrast, jfloat shadows, jfloat highlights,
+        jfloatArray alpha, jboolean scene_referred) {
     return guarded<jintArray>(env, [&]() -> jintArray {
         const int count = env->GetArrayLength(data) / 3;
         std::vector<jint> pixels(count);
         const auto matrix = display_matrix(ev, warmth, tint);
+        std::vector<jfloat> opacity(alpha ? count : 0);
+        if (alpha) {
+            if (env->GetArrayLength(alpha) != count) throw std::runtime_error("照片透明度尺寸无效");
+            env->GetFloatArrayRegion(alpha, 0, count, opacity.data());
+        }
         auto* samples = env->GetFloatArrayElements(data, nullptr);
         if (!samples) return nullptr;
         for (int i = 0; i < count; ++i) {
             Rgb v{samples[i * 3], samples[i * 3 + 1], samples[i * 3 + 2]};
-            v = display_linear(multiply(matrix, v), contrast, shadows, highlights);
+            v = display_linear(multiply(matrix, v), contrast, shadows, highlights, scene_referred);
+            if (alpha) v = preview_over_white(v, opacity[i]);
             pixels[i] = static_cast<jint>(0xff000000u | (encode(v[0]) << 16) | (encode(v[1]) << 8) | encode(v[2]));
         }
         env->ReleaseFloatArrayElements(data, samples, JNI_ABORT);
@@ -225,21 +258,23 @@ Java_studio_qingying_raw_NativeRaw_renderCpu(JNIEnv* env, jobject, jfloatArray d
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
-Java_studio_qingying_raw_NativeRaw_exportJpeg(JNIEnv* env, jobject, jstring path, jstring destination,
-        jfloat ev, jfloat warmth, jfloat tint, jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality) {
-    return guarded<jintArray>(env, [&]() -> jintArray {
+Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
+        jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality) {
+    return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
-        const RawFrame frame(input.get(), false);
-        using File = std::unique_ptr<FILE, decltype(&fclose)>;
-        File file(std::fopen(output.get(), "wb"), fclose);
-        if (!file) throw std::runtime_error("无法创建 JPEG");
-        if (!write_jpeg(frame, file.get(), {ev, warmth, tint, contrast, shadows, highlights, crop}, quality)
-                || std::fflush(file.get()) != 0) throw std::runtime_error("JPEG 写入失败");
-        const auto area = centered_crop(frame.width, frame.height, crop);
-        const jint dimensions[]{area.w, area.h};
-        const auto result = env->NewIntArray(2);
-        if (result) env->SetIntArrayRegion(result, 0, 2, dimensions);
-        return result;
+        const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop};
+        if (codec < 0 || codec > 2) throw std::runtime_error("未知的导出格式");
+        switch (kind) {
+            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality);
+            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality);
+            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality);
+            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality);
+            case 4:
+            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality);
+            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality);
+            default: throw std::runtime_error("未知的源照片格式");
+        }
     });
 }

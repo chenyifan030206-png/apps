@@ -18,7 +18,8 @@ class RawAcceptanceTest {
             val raw = File(context.filesDir, name)
             assertTrue("Missing test fixture ${raw.name}", raw.isFile)
             val before = hash(raw)
-            val frame = NativeRaw.decode(raw.absolutePath)
+            val photo = PhotoFile.identify(raw, raw.name)
+            val frame = photo.preview()
             assertTrue(frame.camera, frame.camera.contains("ILCE-7CM2"))
             assertTrue("Expected finite scene-linear RGB", frame.rgb.all(Float::isFinite))
             assertTrue("Expected real sensor content", frame.rgb.any { it > 0.1f })
@@ -29,7 +30,7 @@ class RawAcceptanceTest {
             correctedProxy.recycle()
             val jpeg = File.createTempFile("full-", ".jpg", context.cacheDir)
             try {
-                val size = NativeRaw.exportJpeg(raw.absolutePath, jpeg.absolutePath, 1f, .6f, -.3f, 0f, 0f, 0f, 0, 95)
+                val size = photo.export(jpeg, Edits(ev = 1f, warmth = .6f, tint = -.3f), ExportFormat.JPEG, 95)
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(jpeg.absolutePath, bounds)
                 val expected = when (name) {
@@ -46,7 +47,7 @@ class RawAcceptanceTest {
                 assertEquals("Source hash changed", before, hash(raw))
                 android.util.Log.i("RawStudioTest", "${raw.name} proxy=${frame.width}x${frame.height} jpeg=${size.joinToString("x")} bytes=${jpeg.length()} sha256=$before")
                 if (name == names.first()) {
-                    val square = NativeRaw.exportJpeg(raw.absolutePath, jpeg.absolutePath, 0f, 0f, 0f, 0f, 0f, 0f, 1, 90)
+                    val square = photo.export(jpeg, Edits(crop = 1), ExportFormat.JPEG, 90)
                     BitmapFactory.decodeFile(jpeg.absolutePath, bounds)
                     assertEquals(minOf(size[0], size[1]), square[0])
                     assertEquals(square[0], square[1])

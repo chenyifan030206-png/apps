@@ -6,3 +6,5 @@
 /external/
 /artifacts/
 *.ARW
+
+__pycache__/

@@ -62,8 +62,14 @@ private fun Studio(model: EditorModel) {
     val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.open(uri)
     }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) { uri ->
-        if (uri != null) model.export(uri)
+    val jpegExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) { uri ->
+        if (uri != null) model.export(uri, ExportFormat.JPEG)
+    }
+    val pngExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
+        if (uri != null) model.export(uri, ExportFormat.PNG)
+    }
+    val tiffExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/tiff")) { uri ->
+        if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
     var showExport by remember { mutableStateOf(false) }
     var original by remember(model.proxy) { mutableStateOf(false) }
@@ -85,9 +91,9 @@ private fun Studio(model: EditorModel) {
                 Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     if (model.busy) CircularProgressIndicator(Modifier.size(32.dp))
                     else {
-                        Text("打开一张 RAW 照片", style = MaterialTheme.typography.headlineSmall)
+                        Text("打开一张照片", style = MaterialTheme.typography.headlineSmall)
                         Spacer(Modifier.height(8.dp))
-                        Text("从文件中选择 Sony ARW", color = colors.onSurfaceVariant)
+                        Text("支持常见照片与相机 RAW", color = colors.onSurfaceVariant)
                         Spacer(Modifier.height(24.dp))
                         Button(onClick = { open.launch(arrayOf("*/*")) }) { Text("选择照片") }
                     }
@@ -113,19 +119,32 @@ private fun Studio(model: EditorModel) {
     }
     if (showExport) AlertDialog(
         onDismissRequest = { showExport = false },
-        title = { Text("导出 JPEG") },
+        title = { Text("导出照片") },
         text = {
             Column {
-                Text(if (model.edits.crop == 0) "RAW 原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
-                Spacer(Modifier.height(14.dp))
-                Text("质量 ${model.quality}%")
-                Slider(model.quality.toFloat(), { model.quality = it.toInt() }, valueRange = 60f..100f)
+                Text(if (model.edits.crop == 0) "原始像素尺寸 · sRGB" else "按当前裁剪导出 · sRGB")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (format in ExportFormat.entries) {
+                        FilterChip(model.exportFormat == format, { model.exportFormat = format },
+                            label = { Text(format.title) })
+                    }
+                }
+                if (model.exportFormat == ExportFormat.JPEG) {
+                    Text("质量 ${model.quality}%")
+                    Slider(model.quality.toFloat(), { model.quality = it.toInt() }, valueRange = 60f..100f)
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = {
                 showExport = false
-                export.launch(model.title.substringBeforeLast('.') + "-清影.jpg")
+                val format = model.exportFormat
+                val name = model.title.substringBeforeLast('.') + "-清影." + format.extension
+                when (format) {
+                    ExportFormat.JPEG -> jpegExport.launch(name)
+                    ExportFormat.PNG -> pngExport.launch(name)
+                    ExportFormat.TIFF -> tiffExport.launch(name)
+                }
             }) { Text("选择保存位置") }
         },
         dismissButton = { TextButton(onClick = { showExport = false }) { Text("取消") } }
@@ -165,7 +184,7 @@ private fun Photo(frame: Proxy, edits: Edits, modifier: Modifier) {
                     Bitmap.createBitmap(rendered, (frame.width - w) / 2, (frame.height - h) / 2, w, h)
                 }
             }
-            bitmap?.let { Image(it.asImageBitmap(), "RAW 预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+            bitmap?.let { Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
         }
     }
 }
@@ -200,7 +219,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                 1 -> {
                     EditSlider("暖冷", e.warmth, -1f..1f, !model.busy, "", { model.update(e.copy(warmth = it)) }, model::finishEdit)
                     EditSlider("色调", e.tint, -1f..1f, !model.busy, "", { model.update(e.copy(tint = it)) }, model::finishEdit)
-                    model.proxy?.let { Text("${it.camera} · ISO ${it.iso.toInt()}",
+                    model.proxy?.let { Text(if (it.camera.isBlank()) model.inputFormat else "${it.camera} · ISO ${it.iso.toInt()}",
                         Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall) }
                 }

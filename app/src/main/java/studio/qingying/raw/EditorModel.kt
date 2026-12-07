@@ -20,7 +20,8 @@ import java.io.File
 import java.io.IOException
 import java.util.Locale
 
-data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camera: String, val iso: Float)
+data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camera: String, val iso: Float,
+                 val alpha: FloatArray? = null, val sceneReferred: Boolean = true)
 
 data class Edits(
     val ev: Float = 0f, val warmth: Float = 0f, val tint: Float = 0f,
@@ -57,18 +58,23 @@ data class Edits(
 internal object NativeRaw {
     init { System.loadLibrary("qingying") }
     external fun decode(path: String): Proxy
+    external fun isRaw(path: String): Boolean
+    external fun rasterPreview(bitmap: Bitmap): Proxy
+    external fun filePreview(path: String, kind: Int): Proxy
+    external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
+                             ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
+                             highlights: Float, crop: Int, quality: Int): IntArray
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
-                           contrast: Float, shadows: Float, highlights: Float): IntArray
-    external fun exportJpeg(path: String, output: String, ev: Float, warmth: Float, tint: Float,
-                            contrast: Float, shadows: Float, highlights: Float, crop: Int, quality: Int): IntArray
+                           contrast: Float, shadows: Float, highlights: Float,
+                           alpha: FloatArray? = null, sceneReferred: Boolean = true): IntArray
 }
 
 internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val resolver = app.contentResolver
     private val store = app.getSharedPreferences("raw_projects", Context.MODE_PRIVATE)
     private val cache = app.cacheDir
-    private var input: File? = null
+    private var input: PhotoFile? = null
     private var source: Uri? = null
     private var reopen: Uri? = store.getString("last", null)?.let(Uri::parse)
     private val undoStack = ArrayDeque<Edits>()
@@ -90,6 +96,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     var canRedo by mutableStateOf(false)
         private set
     var quality by mutableStateOf(95)
+    var exportFormat by mutableStateOf(ExportFormat.JPEG)
+    var inputFormat by mutableStateOf("")
+        private set
 
     init {
         // This folder contains only fully disposable source copies and staged JPEGs.
@@ -101,7 +110,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         finishEdit()
         busy = true
-        status = "正在读取传感器数据…"
+        status = "正在读取照片…"
         viewModelScope.launch {
             var staged: File? = null
             try {
@@ -111,7 +120,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 val loaded = withContext(Dispatchers.IO) {
                     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "原始照片"
-                    val file = File.createTempFile("rawstudio-", ".raw", cache)
+                    val file = File.createTempFile("rawstudio-", ".image", cache)
                     staged = file
                     val stream = resolver.openInputStream(uri) ?: throw IOException("文件不可读取")
                     stream.use { from ->
@@ -122,19 +131,21 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                                 val size = from.read(buffer)
                                 if (size < 0) break
                                 bytes += size
-                                if (bytes > 256L * 1024 * 1024) throw IOException("RAW 文件超过 256 MB")
+                                if (bytes > 256L * 1024 * 1024) throw IOException("照片文件超过 256 MB")
                                 to.write(buffer, 0, size)
                             }
                         }
                     }
                     val start = System.nanoTime()
-                    val frame = NativeRaw.decode(file.absolutePath)
-                    android.util.Log.i("RawStudio", "RAW proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
-                    Triple(name, file, frame)
+                    val photo = PhotoFile.identify(file, name)
+                    val frame = photo.preview()
+                    android.util.Log.i("RawStudio", "${photo.format} proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
+                    Triple(name, photo, frame)
                 }
-                input?.delete()
+                input?.file?.delete()
                 source = uri
                 input = loaded.second
+                inputFormat = loaded.second.format
                 staged = null
                 title = loaded.first
                 edits = store.getString(uri.toString(), null)
@@ -195,31 +206,30 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         refreshHistory()
     }
 
-    fun export(uri: Uri) {
+    fun export(uri: Uri, format: ExportFormat) {
         val file = input ?: return
         if (busy || uri == source) return
         finishEdit()
         val p = edits
-        val jpegQuality = quality
+        val exportQuality = quality
         busy = true
-        status = "正在以 RAW 尺寸显影和编码…"
+        status = "正在渲染并导出照片…"
         viewModelScope.launch {
             try {
                 val dimensions = withContext(Dispatchers.IO) {
-                    val temp = File.createTempFile("rawstudio-", ".jpg", cache)
+                    val temp = File.createTempFile("rawstudio-", ".${format.extension}", cache)
                     try {
                         val start = System.nanoTime()
-                        val size = NativeRaw.exportJpeg(file.absolutePath, temp.absolutePath, p.ev, p.warmth, p.tint,
-                            p.contrast, p.shadows, p.highlights, p.crop, jpegQuality)
+                        val size = file.export(temp, p, format, exportQuality)
                         val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
                         stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
-                        android.util.Log.i("RawStudio", "JPEG ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
+                        android.util.Log.i("RawStudio", "${format.title} ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
                         size
                     } finally {
                         temp.delete()
                     }
                 }
-                status = "JPEG 已保存 · ${dimensions[0]} × ${dimensions[1]}"
+                status = "${format.title} 已保存 · ${dimensions[0]} × ${dimensions[1]}"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -242,7 +252,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 }
 
 internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
-    val pixels = NativeRaw.renderCpu(proxy.rgb, ev, warmth, tint, contrast, shadows, highlights)
+    val pixels = NativeRaw.renderCpu(proxy.rgb, ev, warmth, tint, contrast, shadows, highlights, proxy.alpha, proxy.sceneReferred)
     return Bitmap.createBitmap(pixels, proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
 }
 
