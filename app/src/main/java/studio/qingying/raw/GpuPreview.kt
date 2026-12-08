@@ -3,6 +3,7 @@ package studio.qingying.raw
 import android.content.Context
 import android.opengl.GLES30 as GL
 import android.opengl.GLSurfaceView
+import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
@@ -19,11 +20,15 @@ internal fun cropSize(w: Int, h: Int, mode: Int): Pair<Int, Int> {
 
 private val gpuControls = setOf(Control.Whites, Control.Blacks, Control.Compression,
     Control.ToneShadows, Control.ToneDarks, Control.ToneLights, Control.ToneHighlights,
-    Control.Saturation, Control.Vibrance).mapTo(HashSet()) { it.name }
+    Control.Saturation, Control.Vibrance, Control.Mono, Control.GradeBlend, Control.GradeBalance,
+    Control.SkinProtection, Control.HighlightProtection, Control.PointHue, Control.PointWidth, Control.PointSoft,
+    Control.PointSat, Control.PointShift, Control.PointLight, Control.PointChroma, Control.PointLuma, Control.PointExclude).mapTo(HashSet()) { it.name }
 
 internal fun Edits.canUseGpuPreview(): Boolean =
-    geometry == Geometry() && masks.isEmpty() && pro.lut == null && pro.curves.isEmpty() &&
-        pro.hsl.isEmpty() && pro.wheels.isEmpty() && pro.mono.isEmpty() && pro.values.keys.all(gpuControls::contains)
+    masks.none { layer ->
+        layer.visible && layer.opacity > 0f &&
+            (layer.controls.values.any { it != 0f } || layer.shapes.any { it.type.repair && it.points.isNotEmpty() })
+    } && pro.values.keys.all(gpuControls::contains)
 
 internal data class CanvasRegion(val left: Float, val top: Float, val width: Float, val height: Float) {
     val centerX get() = left + width * .5f
@@ -52,21 +57,25 @@ internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(
     }
 }
 
-private data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float, val region: CanvasRegion)
+internal data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float, val region: CanvasRegion)
 
-private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Renderer {
+internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Renderer {
     @Volatile var state: PreviewState? = null
     private var uploaded: Proxy? = null
     private var program = 0
     private var submittedEdits: Edits? = null
+    private lateinit var professional: GpuProfessional
     private var texture = 0
     private var width = 0
     private var height = 0
-    private var locations = IntArray(11)
+    private var locations = IntArray(13)
     private var developed = DevelopedLayer()
     private var original = DevelopedLayer()
     private val neutralEdits = Array(4) { Edits(crop = it) }
-    private var detailedDisplay = false
+    private var completionFence = 0L
+    private var completionStart = 0L
+    private var submittedRevision = 0L
+    private var outstandingRevision = 0L
 
     private class DevelopedLayer {
         var texture = 0
@@ -81,7 +90,9 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
         guarded {
             uploaded = null
             submittedEdits = null
+            completionFence = 0L
             program = editorTrace("qy.pipeline_create") { link(vertexSource, fragmentSource) }
+            professional = GpuProfessional(program)
             val status = IntArray(1)
             val layers = IntArray(2)
             val framebuffers = IntArray(2)
@@ -96,7 +107,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                 framebuffer = framebuffers[1]
             }
             locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement",
-                "levels", "zones", "colorAmount").map {
+                "levels", "zones", "colorAmount", "geometry", "orientation").map {
                 GL.glGetUniformLocation(program, it)
             }.toIntArray()
             GL.glGenTextures(1, status, 0)
@@ -122,6 +133,17 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
         val current = state ?: return
         if (program == 0 || width == 0 || height == 0) return
         guarded {
+            if (completionFence != 0L) {
+                val result = GL.glClientWaitSync(completionFence, 0, 0L)
+                if (result != GL.GL_TIMEOUT_EXPIRED) {
+                    if (result == GL.GL_ALREADY_SIGNALED || result == GL.GL_CONDITION_SATISFIED) {
+                        editorCounter("qy.gpu_complete_revision", outstandingRevision)
+                        editorCounter("qy.gpu_complete_observed_ns", System.nanoTime() - completionStart)
+                    }
+                    GL.glDeleteSync(completionFence)
+                    completionFence = 0L
+                }
+            }
             GL.glActiveTexture(GL.GL_TEXTURE0)
             GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
             val upload = uploaded !== current.frame
@@ -149,18 +171,19 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                 editorCounter("qy.source_texture_height", current.frame.height.toLong())
             }
             val p = current.edits
-            val (cw, ch) = cropSize(current.frame.width, current.frame.height, p.crop)
+            val bounds = p.geometry.nativeCrop(current.frame.width, current.frame.height, p.crop)
+            val rotated = (p.geometry.turns and 1) != 0
+            val cw = bounds[if (rotated) 3 else 2]
+            val ch = bounds[if (rotated) 2 else 3]
             // Budget for the full surface, independently of panel and pan.
             val screenFit = min(width.toFloat() / cw, height.toFloat() / ch)
-            detailedDisplay = current.zoom > if (detailedDisplay) 1.3f else 1.65f
-            val capacity = min(1f, screenFit * if (detailedDisplay) 2f else 1f)
+            val capacity = min(1f, screenFit)
             val targetWidth = ceil(cw * capacity).toInt().coerceIn(1, cw)
             val targetHeight = ceil(ch * capacity).toInt().coerceIn(1, ch)
             val neutral = neutralEdits[p.crop.coerceIn(0, neutralEdits.lastIndex)]
-            prepare(original, current.frame, neutral, cw, ch, targetWidth, targetHeight)
-            val layer = if (p == neutral) original else developed.also {
-                prepare(it, current.frame, p, cw, ch, targetWidth, targetHeight)
-            }
+            val layer = if (p == neutral || (p.geometry != Geometry() && p == neutral.copy(geometry = p.geometry)))
+                original else developed
+            prepare(layer, current.frame, p, bounds, targetWidth, targetHeight)
 
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
             GL.glClearColor(0.063f, 0.063f, 0.063f, 1f)
@@ -183,12 +206,21 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
             }
             GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
             GL.glDisable(GL.GL_SCISSOR_TEST)
+            if (Trace.isEnabled()) {
+                val revision = ++submittedRevision
+                editorCounter("qy.gpu_submit_revision", revision)
+                if (completionFence == 0L) {
+                    completionStart = System.nanoTime()
+                    outstandingRevision = revision
+                    completionFence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+                }
+            }
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }
     }
 
-    private fun prepare(layer: DevelopedLayer, frame: Proxy, edits: Edits, cw: Int, ch: Int,
+    private fun prepare(layer: DevelopedLayer, frame: Proxy, edits: Edits, bounds: IntArray,
                         targetWidth: Int, targetHeight: Int) {
         if (layer.width != targetWidth || layer.height != targetHeight) {
             editorTrace("qy.developed_texture_allocate") {
@@ -221,10 +253,13 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                 GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
                     pro[Control.ToneLights], pro[Control.ToneHighlights])
                 GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
+                professional.update(pro)
                 submittedEdits = edits
             }
-            GL.glUniform4f(locations[4], ((frame.width - cw) / 2).toFloat() / frame.width,
-                ((frame.height - ch) / 2).toFloat() / frame.height, cw.toFloat() / frame.width, ch.toFloat() / frame.height)
+            GL.glUniform4f(locations[4], bounds[0].toFloat(), bounds[1].toFloat(), bounds[2].toFloat(), bounds[3].toFloat())
+            val geometry = edits.geometry
+            GL.glUniform4f(locations[11], geometry.angle, geometry.perspectiveX, geometry.perspectiveY, geometry.radial)
+            GL.glUniform3i(locations[12], geometry.turns and 3, if (geometry.flipX) 1 else 0, if (geometry.flipY) 1 else 0)
             GL.glUniform1i(locations[5], 0)
             GL.glUniform1i(locations[6], if (frame.sceneReferred) 1 else 0)
             GL.glUniform4f(locations[7], 1f, 1f, 0f, 0f)
@@ -282,15 +317,17 @@ void main() {
 """
 
 // Mirrors color.hpp; the three color matrix rows are generated by the native engine.
-private const val fragmentSource = """#version 300 es
+private val fragmentSource = """#version 300 es
 precision highp float;
 uniform highp sampler2D image;
 uniform bool sceneReferred;
 uniform vec3 row0, row1, row2, tone, levels;
-uniform vec4 crop, zones;
+uniform vec4 crop, zones, geometry;
+uniform ivec3 orientation;
 uniform vec2 colorAmount;
 in vec2 uv;
 out vec4 color;
+$professionalUniforms
 const vec3 LUMA = vec3(.212639,.715169,.072192);
 
 vec3 fixedGamut(vec3 rgb, float y) {
@@ -312,7 +349,10 @@ vec3 gradeLevels(vec3 rgb) {
     float mapped = clamp(y + .24*levels.x*smoothstep(.55,.98,y)
         + .10*levels.y*(1.0-smoothstep(.015,.22,y))
         + .34*dot(zones,weights)*y*(1.0-y) + .58*levels.z*(.42-y)*y*(1.0-y), 0.0,1.0);
-    return y > .000001 ? rgb * (mapped/y) : vec3(mapped);
+    mapped = curveLookup(4, mapped);
+    vec3 outRgb = y > .000001 ? rgb * (mapped/y) : vec3(mapped);
+    for (int i = 0; i < 3; ++i) outRgb[i] = curveLookup(i+1, curveLookup(0, outRgb[i]));
+    return outRgb;
 }
 
 vec3 toLab(vec3 rgb) {
@@ -338,20 +378,53 @@ vec3 fromLab(vec3 lab) {
 vec3 gradeColor(vec3 rgb) {
     vec3 lab = toLab(gamut(rgb));
     float chroma = length(lab.yz);
-    if (chroma > 0.0) {
-        float angle = atan(lab.z, lab.y);
-        float deg = degrees(angle) + (angle < 0.0 ? 360.0 : 0.0);
-        float skin = smoothstep(.018,.11,chroma)*(1.0-smoothstep(18.0,44.0,abs(deg-51.0)));
-        float gain = max(0.0,1.0 + colorAmount.x +
-            colorAmount.y*(1.0-smoothstep(.035,.26,chroma))*(1.0-.65*skin));
-        lab.yz = chroma * gain * vec2(cos(angle),sin(angle));
+    float angle = chroma > 0.0 ? atan(lab.z, lab.y) : 0.0;
+    float deg = degrees(angle) + (angle < 0.0 ? 360.0 : 0.0);
+    float skin = smoothstep(.018,.11,chroma)*(1.0-smoothstep(18.0,44.0,abs(deg-51.0)));
+    const float centers[8] = float[8](27.0,54.0,103.0,145.0,194.0,259.0,296.0,332.0);
+    vec3 bands = vec3(0.0);
+    float gray = 0.0, total = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float d = abs(mod(deg-centers[i]+180.0,360.0)-180.0);
+        float w = 1.0-smoothstep(0.0,61.0,d);
+        bands += w*hslBands[i];
+        gray += w*monoBands[i];
+        total += w;
+    }
+    float weight = smoothstep(.003,.055,chroma)/max(1.0,total);
+    float distance = abs(mod(deg-pointRange.x+180.0,360.0)-180.0)/180.0;
+    float mask = (1.0-smoothstep(pointRange.y*.65,pointRange.y+pointRange.z*.35,distance)) *
+        (1.0-smoothstep(.08,.42,abs(chroma*3.0-pointTarget.x))) *
+        (1.0-smoothstep(.12,.68,abs(lab.x-pointTarget.y)));
+    float selected = (pointTarget.z != 0.0 ? 1.0-mask : mask)*smoothstep(.006,.08,chroma);
+    angle += .69*(bands.x*weight + pointColor.x*selected);
+    float adjusted = max(0.0, chroma*(1.0 + colorAmount.x + bands.y*weight + pointColor.y*selected +
+        colorAmount.y*(1.0-smoothstep(.035,.26,chroma))*(1.0-.65*skin)));
+    lab.x += .19*(bands.z*weight + pointColor.z*selected);
+    lab.yz = adjusted*vec2(cos(angle),sin(angle));
+    float pos = clamp(lab.x-.28*gradeControls.y,0.0,1.0);
+    float overlap = .12+.55*gradeControls.x;
+    float dark = 1.0-smoothstep(.37-overlap*.5,.37+overlap*.5,pos);
+    float bright = smoothstep(.68-overlap*.5,.68+overlap*.5,pos);
+    vec4 weights = vec4(dark,1.0-dark-bright,bright,1.0);
+    for (int i = 0; i < 4; ++i) {
+        vec3 wheel = gradeWheels[i];
+        if (wheel.y == 0.0 && wheel.z == 0.0) continue;
+        float protection = (1.0-gradeControls.z*skin) *
+            (1.0-gradeControls.w*smoothstep(.73,.98,lab.x));
+        float hue = radians(wheel.x);
+        lab.yz += vec2(cos(hue),sin(hue))*(weights[i]*protection*.19*wheel.y);
+        lab.x += weights[i]*protection*.22*wheel.z;
+    }
+    if (professionalStages.z != 0) {
+        lab.x += .28*gray*weight;
+        lab.yz = vec2(0.0);
     }
     lab.x = clamp(lab.x,0.0,1.0);
     return gamut(fromLab(lab));
 }
 
-void main() {
-    vec4 source = texture(image, crop.xy + uv * crop.zw);
+vec4 developBase(vec4 source) {
     vec3 raw = source.rgb;
     vec3 rgb = vec3(dot(row0, raw), dot(row1, raw), dot(row2, raw));
     float y = dot(rgb, LUMA);
@@ -366,11 +439,47 @@ void main() {
             : d <= 0.0 ? shaped : 0.65 + 0.35 * d / (0.35 + d);
         linear = fixedGamut(rgb * (mapped / y), mapped);
     }
-    bool adjustLevels = any(notEqual(levels, vec3(0.0))) || any(notEqual(zones, vec4(0.0)));
-    bool adjustColor = any(notEqual(colorAmount, vec2(0.0)));
+    return vec4(linear, source.a);
+}
+vec4 transformedBase() {
+    ivec2 dimensions = textureSize(image, 0);
+    if (all(equal(geometry, vec4(0.0))) && all(equal(orientation, ivec3(0)))) {
+        return developBase(texture(image, (crop.xy + uv*crop.zw)/vec2(dimensions)));
+    }
+    int turn = orientation.x;
+    vec2 outputSize = (turn % 2) == 0 ? crop.zw : crop.wz;
+    vec2 xy = uv - .5;
+    float angle = radians(geometry.x), ca = cos(angle), sa = sin(angle);
+    float scale = 1.0 + .38*(abs(geometry.y)+abs(geometry.z)) + .45*max(0.0,geometry.w);
+    float radial = 1.0 + geometry.w*dot(xy,xy)*1.6;
+    float plane = max(.4, 1.0 + dot(geometry.yz, xy)*.6);
+    float z = max(abs(ca)+abs(sa)*outputSize.y/outputSize.x, abs(ca)+abs(sa)*outputSize.x/outputSize.y)*scale*plane;
+    vec2 p = xy*outputSize;
+    p = vec2(ca*p.x + sa*p.y, -sa*p.x+ca*p.y)*(radial/z);
+    p = turn == 1 ? vec2(p.y,-p.x) : turn == 2 ? -p : turn == 3 ? vec2(-p.y,p.x) : p;
+    if (orientation.y != 0) p.x = -p.x;
+    if (orientation.z != 0) p.y = -p.y;
+    vec2 at = clamp(crop.xy + crop.zw*.5 + p - .5, vec2(0.0), vec2(dimensions-1));
+    ivec2 i = ivec2(at), j = min(i+1, dimensions-1);
+    vec2 w = fract(at);
+    vec4 a = developBase(texelFetch(image, i, 0));
+    vec4 b = developBase(texelFetch(image, ivec2(j.x,i.y), 0));
+    vec4 c = developBase(texelFetch(image, ivec2(i.x,j.y), 0));
+    vec4 d = developBase(texelFetch(image, j, 0));
+    a.rgb *= a.a; b.rgb *= b.a; c.rgb *= c.a; d.rgb *= d.a;
+    vec4 result = mix(mix(a,b,w.x),mix(c,d,w.x),w.y);
+    result.rgb = result.a > 0.0 ? result.rgb/result.a : vec3(0.0);
+    return result;
+}
+void main() {
+    vec4 source = transformedBase();
+    vec3 linear = source.rgb;
+    bool adjustLevels = professionalStages.x != 0 || any(notEqual(levels, vec3(0.0))) || any(notEqual(zones, vec4(0.0)));
+    bool adjustColor = professionalStages.y != 0;
     if (adjustLevels) linear = gradeLevels(linear);
     if (adjustColor) linear = gradeColor(linear);
     if (adjustLevels || adjustColor) linear = gamut(linear);
+    linear = gradeCube(linear);
     linear = mix(vec3(1.0), linear, source.a);
     vec3 encoded = mix(1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055, 12.92 * linear,
         lessThanEqual(linear, vec3(0.0031308)));

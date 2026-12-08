@@ -33,7 +33,7 @@ internal data class ShotMetadata(
     val iso: String = "", val date: String = ""
 ) {
     val camera: String get() = when {
-        model.uppercase(Locale.ROOT).removePrefix("SONY ").trim() == "ILCE-7CM2" -> "Sony A7C II"
+        model.uppercase(Locale.ROOT).removePrefix("SONY ").trim() == "ILCE-7CM2" -> "Sony α7C II"
         model.isBlank() -> make
         make.isBlank() || model.startsWith(make, ignoreCase = true) -> model
         else -> "$make $model"
@@ -89,7 +89,8 @@ internal data class WatermarkSpec(
     val accent: Boolean = true,
     val keepExif: Boolean = false
 ) {
-    fun encode(): String = JSONObject().put("version",1).put("template",template.name).put("signature",signature)
+    fun encode(): String = JSONObject().put("version",2).put("template",template.name).put("signature",signature)
+        .put("enabled",enabled).put("cameraOverride",cameraOverride).put("settingsOverride",settingsOverride)
         .put("fields",fields).put("anchor",anchor).put("offsetX",offsetX.toDouble()).put("offsetY",offsetY.toDouble())
         .put("opacity",opacity.toDouble()).put("size",size.toDouble()).put("border",border.toDouble())
         .put("rotation",rotation.toDouble()).put("logo",logo).put("logoScale",logoScale.toDouble())
@@ -102,7 +103,10 @@ internal data class WatermarkSpec(
                 val n = o.optDouble(key, fallback.toDouble()).toFloat()
                 return if (n.isFinite()) n.coerceIn(limits) else fallback
             }
-            WatermarkSpec(template = WatermarkTemplate.valueOf(o.optString("template", WatermarkTemplate.SonyWhite.name)),
+            WatermarkSpec(enabled = o.optBoolean("enabled", false),
+                cameraOverride = o.optString("cameraOverride").take(120),
+                settingsOverride = o.optString("settingsOverride").take(160),
+                template = WatermarkTemplate.valueOf(o.optString("template", WatermarkTemplate.SonyWhite.name)),
                 signature = o.optString("signature").take(240), fields = o.optInt("fields",7) and 15,
                 anchor = o.optInt("anchor",8).coerceIn(0,8), offsetX = num("offsetX",0f,-1f..1f),
                 offsetY = num("offsetY",0f,-1f..1f), opacity = num("opacity",1f,0f..1f),
@@ -146,7 +150,7 @@ internal object WatermarkLayout {
         val w = width * edge / short
         val h = height * edge / short
         val template = spec.template
-        val border = if (template.framed) 25f * spec.border else 0f
+        val border = if (template.framed) 35f * spec.border else 0f
         val camera = if (spec.fields and 1 != 0) spec.cameraOverride.ifBlank { metadata.camera } else ""
         val settings = if (spec.fields and 4 != 0) spec.settingsOverride.ifBlank { metadata.settings } else ""
         val lens = if (spec.fields and 2 != 0) metadata.lens else ""
@@ -155,8 +159,8 @@ internal object WatermarkLayout {
         val title = listOf(if (template.framed) spec.signature else "",camera).filter(String::isNotBlank).joinToString("  ·  ")
         val detail = listOf(settings, date).filter(String::isNotBlank).joinToString("  ·  ")
         val subheading = listOf(lens, if (template.framed) "" else spec.signature).filter(String::isNotBlank).joinToString("  ·  ")
-        val fontSize = 25f * spec.size
-        val padding = 25f
+        val fontSize = (if (brandStyle) 29f else 25f) * spec.size
+        val padding = if (brandStyle || template.overlay) 35f else 25f
         val inkAlpha = spec.opacity
         fun paint(size: Float, bold: Boolean): TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = template.ink
@@ -194,7 +198,7 @@ internal object WatermarkLayout {
         val second = metaLine?.height ?: 0
         val block = if (brandStyle) maxOf(first, second) else first + second
         val contentH = maxOf(block.toFloat(), logoH)
-        val footer = if (template.overlay) 0f else maxOf(if (template.framed) 90f else 80f, contentH + if (template.framed) 2 * border else 32f)
+        val footer = if (template.overlay) 0f else maxOf(if (template.framed) 105f else 95f, contentH + if (template.framed) 2 * border else 32f)
         val stampH = if (template.overlay) max(1f, contentH + 2 * padding) else footer
         val angle = if (template.overlay) spec.rotation else 0f
         val radians = angle * PI / 180

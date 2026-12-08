@@ -159,6 +159,11 @@ public:
         return { w*.5f+(g[2]>.5f?-rx:rx)-.5f, h*.5f+(g[3]>.5f?-ry:ry)-.5f };
     }
 
+    float overlay_coverage(int x, int y, int w, int h, const Rgb& original) const {
+        if (overlay < 0 || size_t(overlay) >= layers.size()) return 0.f;
+        return layers[overlay].weight((x+.5f)/w, (y+.5f)/h, original);
+    }
+
     template<class Sample>
     Rgb adjust(Rgb result,const Rgb& original,int x,int y,int w,int h,const Sample& sample) const {
         const float u=(x+.5f)/w,v=(y+.5f)/h;
@@ -184,10 +189,7 @@ public:
             }
             const float weight=layer.weight(u,v,original);
             if(weight<=0.f) continue;
-            if(std::none_of(layer.values.begin(),layer.values.end(),[](float f){return f!=0.f;})) {
-                if(int(index)==overlay) result=professional::mix(result,Rgb{1.f,0.f,0.f},weight*.48f);
-                continue;
-            }
+            if(std::none_of(layer.values.begin(),layer.values.end(),[](float f){return f!=0.f;})) continue;
             auto p=result;
             const auto& a=layer.values;
             const float l=professional::luminance(p);
@@ -230,11 +232,6 @@ public:
             }
             p=professional::gamut(p);
             for(int c=0;c<3;++c) result[c]=mix(result[c],p[c],weight);
-            if (int(index)==overlay) {
-                result[0]=mix(result[0],1.f,weight*.48f);
-                result[1]*=1.f-weight*.48f;
-                result[2]*=1.f-weight*.48f;
-            }
         }
         return result;
     }

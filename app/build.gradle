@@ -4,6 +4,28 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 def dependenciesRoot = providers.gradleProperty('rawDependencies').getOrElse(rootProject.file('external').absolutePath)
+def buildRevision = providers.gradleProperty('qingyingBuildSha').orElse(providers.exec {
+    commandLine 'git', '-C', rootProject.projectDir.absolutePath, 'rev-parse', 'HEAD'
+    ignoreExitValue = true
+}.standardOutput.asText.map { it.trim() ?: 'unknown' })
+def nativeOptimization = providers.gradleProperty('qingyingNativeOptimization').getOrElse('O2')
+def nativeThinLto = providers.gradleProperty('qingyingNativeThinLto').orElse('OFF').get()
+def jpegSimdX86 = providers.gradleProperty('qingyingJpegSimdX86').orElse('OFF').get()
+def benchmarkKey = rootProject.layout.projectDirectory.file('.gradle/qingying-benchmark.jks')
+def generateBenchmarkKey = tasks.register('generateBenchmarkKey', Exec) {
+    outputs.file(benchmarkKey)
+    onlyIf { !benchmarkKey.asFile.isFile() }
+    doFirst { benchmarkKey.asFile.parentFile.mkdirs() }
+    def keytool = org.gradle.internal.os.OperatingSystem.current().isWindows() ? 'keytool.exe' : 'keytool'
+    commandLine new File(System.getProperty('java.home'), "bin/$keytool"), '-genkeypair', '-storetype', 'JKS',
+        '-keystore', benchmarkKey.asFile, '-storepass', 'benchmark', '-keypass', 'benchmark',
+        '-alias', 'qingying-benchmark', '-dname', 'CN=Qingying Benchmark', '-keyalg', 'RSA',
+        '-keysize', '2048', '-validity', '10000'
+}
+tasks.configureEach {
+    if (name == 'validateSigningBenchmark') dependsOn(generateBenchmarkKey)
+}
+
 android {
     namespace 'studio.qingying.raw'
     compileSdk 35
@@ -13,11 +35,14 @@ android {
         minSdk 29
         targetSdk 35
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
-        versionCode 6
-        versionName '2.1.0-preview'
+        versionCode 7
+        versionName '2.2.0-preview'
+        buildConfigField 'String', 'SOURCE_SHA', '"' + buildRevision.get() + '"'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         externalNativeBuild {
-            cmake { targets 'qingying'; arguments "-DRAW_DEPENDENCIES=${dependenciesRoot}", '-DANDROID_STL=c++_static' }
+            cmake { targets 'qingying'; arguments "-DRAW_DEPENDENCIES=${dependenciesRoot}", '-DANDROID_STL=c++_static',
+                "-DQINGYING_OPTIMIZATION=${nativeOptimization}", "-DQINGYING_THIN_LTO=${nativeThinLto}",
+                "-DQINGYING_JPEG_SIMD_X86=${jpegSimdX86}" }
         }
     }
     externalNativeBuild {
@@ -27,7 +52,34 @@ android {
     if (providers.gradleProperty('qingyingProfileable').isPresent()) {
         buildTypes.debug.debuggable = false
     }
-    buildFeatures { compose true }
+    signingConfigs {
+        benchmark {
+            storeFile benchmarkKey.asFile
+            storePassword 'benchmark'
+            keyAlias 'qingying-benchmark'
+            keyPassword 'benchmark'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        benchmark {
+            initWith release
+            if (providers.gradleProperty('qingyingGenerateProfile').isPresent()) {
+                minifyEnabled false
+                shrinkResources false
+            }
+            applicationIdSuffix '.benchmark'
+            matchingFallbacks = ['release']
+            signingConfig signingConfigs.benchmark
+            debuggable false
+            manifestPlaceholders.qingyingProfileable = true
+        }
+    }
+    buildFeatures { compose true; buildConfig true }
     androidResources { noCompress += "tflite" }
     packaging { jniLibs { useLegacyPackaging false } }
     compileOptions {
@@ -45,6 +97,7 @@ dependencies {
     implementation 'androidx.compose.ui:ui'
     implementation 'androidx.compose.foundation:foundation'
     implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
     implementation 'androidx.activity:activity-compose:1.10.1'
     implementation 'androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.0'
     implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0'

@@ -78,6 +78,11 @@ data class Edits(
 
 internal object NativeRaw {
     init { System.loadLibrary("qingying") }
+    external fun buildTileStore(source: String, bitmap: Bitmap?, kind: Int, destination: String,
+                                cancellation: CancellationSignal)
+    external fun renderTile(path: String, bitmap: Bitmap?, left: Int, top: Int, width: Int, height: Int,
+                            crop: Int, basic: FloatArray, pro: FloatArray?,
+                            cancellation: CancellationSignal): IntArray?
     external fun decode(path: String, edge: Int = 1400): Proxy
     external fun isRaw(path: String): Boolean
     external fun rasterPreview(bitmap: Bitmap, edge: Int = 1400): Proxy
@@ -87,7 +92,8 @@ internal object NativeRaw {
                              highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int): IntArray?
+                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int,
+                                    overlayOnly: Boolean): IntArray?
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -99,20 +105,31 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val store = app.getSharedPreferences("raw_projects", Context.MODE_PRIVATE)
     private val editSaver = ProjectEditSaver(store)
     private val cache = app.cacheDir
+    var tileSource by mutableStateOf<PhotoFile?>(null)
+        private set
     private var input: PhotoFile? = null
     private var source: Uri? = null
     private var editorSequence: List<String> = emptyList()
+    private var pendingPhoto: Uri? = null
+    private var openGeneration = 0L
+    private var openJob: kotlinx.coroutines.Job? = null
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
+    private val thumbnailRevisions = androidx.compose.runtime.mutableStateMapOf<String, Long>()
+    fun thumbnailRevision(uri: String): Long = thumbnailRevisions[uri] ?: 0L
+    private val thumbnailMemory = object : android.util.LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
     private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
-    private val watermarkOverrides = mutableMapOf<String, Pair<String, String>>()
     var watermark by mutableStateOf(WatermarkSpec.read(store.getString("watermark-preset", null)))
         private set
 
     fun applyWatermark(value: WatermarkSpec) {
         watermark = value
-        source?.let { watermarkOverrides[it.toString()] = value.cameraOverride to value.settingsOverride }
-        store.edit().putString("watermark-preset", value.encode()).apply()
+        val global = value.copy(enabled = false, cameraOverride = "", settingsOverride = "")
+        val editor = store.edit().putString("watermark-preset", global.encode())
+        source?.let { editor.putString("watermark-photo:$it", value.encode()) }
+        editor.apply()
     }
 
     suspend fun watermarkMetadata(): ShotMetadata {
@@ -184,7 +201,12 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         finishEdit()
         preview(null)
         photoTool = null
-        if (page != 8) overlayMask = null
+        if (page != 8) clearMaskInteraction()
+        else {
+            val eligible = edits.masks.filter { layer -> layer.shapes.none { it.type.repair } }
+            val selected = eligible.find { it.id == selectedMask } ?: eligible.lastOrNull()
+            selected?.let { inspectMask(it.id) }
+        }
         if (recentTool != page) {
             recentTool = page
             store.edit().putInt("editor-tool", page).apply()
@@ -193,6 +215,37 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     var selectedMask by mutableStateOf<String?>(null)
     var overlayMask by mutableStateOf<String?>(null)
+    var overlayPolicy by mutableStateOf(OverlayPolicy.Auto)
+        private set
+    var maskInteraction by mutableStateOf(MaskInteraction.Selecting)
+        private set
+
+    fun inspectMask(id: String, interaction: MaskInteraction = MaskInteraction.Selecting) {
+        selectedMask = id
+        overlayMask = id
+        maskInteraction = interaction
+    }
+
+    fun adjustMaskEffect(id: String, transform: (MaskLayer) -> MaskLayer) {
+        maskInteraction = MaskInteraction.Adjusting
+        changeMask(id, transform)
+    }
+
+    fun setMaskOverlayPolicy(policy: OverlayPolicy) {
+        overlayPolicy = policy
+        selectedMask?.let { inspectMask(it, MaskInteraction.Inspecting) }
+    }
+
+    fun clearMaskInteraction() {
+        overlayMask = null
+        maskInteraction = MaskInteraction.Selecting
+    }
+
+    fun effectiveOverlayMask(): String? = when (overlayPolicy) {
+        OverlayPolicy.Off -> null
+        OverlayPolicy.Auto -> overlayMask.takeUnless { maskInteraction == MaskInteraction.Adjusting }
+        OverlayPolicy.Always -> overlayMask
+    }
     var photoTool by mutableStateOf<PhotoTool?>(null)
     private var shapeTarget = 0
     private var repairTarget by mutableStateOf<CurvePoint?>(null)
@@ -293,16 +346,24 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     fun rate(uri: String, stars: Int) = changeCatalog { it.rate(uri, stars) }
 
     fun showLibrary() {
+        if (pendingPhoto != null) {
+            openGeneration++
+            openJob?.cancel()
+            pendingPhoto = null
+            busy = false
+        }
         finishEdit()
         preview(null)
         photoTool = null
-        overlayMask = null
+        clearMaskInteraction()
         if (!busy) status = ""
         inLibrary = true
     }
 
+    val canNavigatePhotos: Boolean get() = !busy || pendingPhoto != null
+
     fun openNeighbor(step: Int) {
-        val current = source?.toString() ?: return
+        val current = (pendingPhoto ?: source)?.toString() ?: return
         val index = editorSequence.indexOf(current)
         if (index >= 0) editorSequence.getOrNull(index + step)?.let { open(Uri.parse(it), restore = true) }
     }
@@ -343,14 +404,20 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun thumbnail(photo: LibraryPhoto): Bitmap? = withContext(thumbnailDispatcher) {
         val saved = editSaver.get(photo.uri)?.json()?.toString()
-        val hash = MessageDigest.getInstance("SHA-256").digest((photo.uri + "\n" + saved.orEmpty()).toByteArray())
+        val hash = MessageDigest.getInstance("SHA-256").digest(("v22-256\n" + photo.uri + "\n" + saved.orEmpty()).toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         val file = File(thumbnailDir, "$hash.png")
         try {
-            if (file.isFile) BitmapFactory.decodeFile(file.path)?.let { return@withContext it }
-            val (_, frame) = readTransient(Uri.parse(photo.uri))
+            thumbnailMemory.get(hash)?.let { return@withContext it }
+            if (file.isFile) BitmapFactory.decodeFile(file.path)?.let {
+                thumbnailMemory.put(hash, it)
+                return@withContext it
+            }
+            val (name, original) = stagePhoto(Uri.parse(photo.uri))
+            val frame = try { PhotoFile.identify(original, name).preview(256) } finally { original.delete() }
             val state = saved?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
-            val bitmap = state.professionalPreview(frame.reduced(235))
+            val bitmap = state.professionalPreview(frame)
+            thumbnailMemory.put(hash, bitmap)
             runCatching {
                 val temp = File.createTempFile("preview-", ".part", thumbnailDir)
                 try {
@@ -403,9 +470,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(uri: Uri, restore: Boolean = false) {
-        if (busy) return
+        if (busy && pendingPhoto == null) return
+        val request = ++openGeneration
+        openJob?.cancel()
+        pendingPhoto = null
         val sequence = if (inLibrary) visiblePhotos.map(LibraryPhoto::uri) else editorSequence
         if (uri == source && proxy != null) {
+            busy = false
             status = ""
             if (uri.toString() in sequence) editorSequence = sequence
             inLibrary = false
@@ -414,7 +485,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         finishEdit()
         busy = true
         status = "正在读取照片…"
-        viewModelScope.launch {
+        pendingPhoto = uri
+        openJob = viewModelScope.launch {
             var staged: File? = null
             try {
                 if (!restore) {
@@ -433,20 +505,22 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     android.util.Log.i("RawStudio", "${photo.format} proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
                     Triple(name, photo, frame)
                 }
+                if (openGeneration != request) return@launch
                 input?.file?.delete()
                 source = uri
                 editorSequence = if (uri.toString() in sequence) sequence else listOf(uri.toString())
                 input = loaded.second
+                tileSource = loaded.second
                 inputFormat = loaded.second.format
                 staged = null
                 title = loaded.first
                 edits = editSaver.get(uri.toString()) ?: Edits()
-                val overrides = watermarkOverrides[uri.toString()]
-                watermark = watermark.copy(enabled = false, cameraOverride = overrides?.first.orEmpty(),
-                    settingsOverride = overrides?.second.orEmpty())
+                val savedWatermark = store.getString("watermark-photo:$uri", null)
+                watermark = if (savedWatermark != null) WatermarkSpec.read(savedWatermark)
+                    else WatermarkSpec.read(store.getString("watermark-preset", null)).copy(enabled = false)
                 versions = readVersions(uri)
                 selectedMask = null
-                overlayMask = null
+                clearMaskInteraction()
                 photoTool = null
                 repairTarget = null
                 previewOverride = null
@@ -466,10 +540,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                status = "无法打开照片 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+                if (openGeneration == request) status = "无法打开照片 · ${error.localizedMessage ?: error.javaClass.simpleName}"
             } finally {
                 staged?.delete()
-                busy = false
+                if (openGeneration == request) {
+                    pendingPhoto = null
+                    busy = false
+                }
             }
         }
     }
@@ -575,8 +652,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 val layer=MaskLayer(name=region.title,shapes=listOf(MaskShape(ShapeType.AiPerson,coverage=coverage)))
                 update(edits.copy(masks=edits.masks+layer))
                 finishEdit()
-                selectedMask=layer.id
-                overlayMask=layer.id
+                inspectMask(layer.id)
                 photoTool=null
                 status=""
             } catch(e:CancellationException) {throw e}
@@ -590,6 +666,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun changeShape(id: String,index: Int,f: (MaskShape) -> MaskShape) {
+        inspectMask(id, MaskInteraction.EditingShape)
         changeMask(id) { layer ->
             layer.copy(shapes=layer.shapes.mapIndexed { i,s -> if(i==index) f(s) else s })
         }
@@ -601,13 +678,14 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         update(edits.copy(masks=edits.masks+layer))
         finishEdit()
         selectedMask=layer.id
-        if(!type.repair) overlayMask=layer.id
+        if(!type.repair) inspectMask(layer.id)
         (if(autoHeal) PhotoTool.AutoHeal else toolFor(type))?.let { selectPhotoTool(it,layer.id,0) }
     }
 
     fun addShape(id: String,type:ShapeType,op:ShapeOp=ShapeOp.Add) {
         val layer=edits.masks.find { it.id==id } ?: return
         if(layer.shapes.size>=24) return
+        if (!type.repair) inspectMask(id, MaskInteraction.EditingShape)
         changeMask(id) { it.copy(shapes=it.shapes+defaultShape(type).copy(op=op)) }
         finishEdit()
         toolFor(type)?.let { selectPhotoTool(it,id,layer.shapes.size) }
@@ -638,7 +716,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     fun selectPhotoTool(tool:PhotoTool,id:String?=null,shape:Int=0) {
         repairTarget=null
-        if(id!=null) selectedMask=id
+        if(id!=null) {
+            if (tool == PhotoTool.MaskBrush || tool == PhotoTool.MaskPolygon || tool == PhotoTool.MaskColor)
+                inspectMask(id, MaskInteraction.EditingShape)
+            else selectedMask=id
+        }
         shapeTarget=shape
         photoTool=tool
     }
@@ -829,11 +911,18 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun exportWatermarkedBatch(selection: List<String>, directory: Uri) {
+    fun exportWatermarkedBatch(selection: List<String>, directory: Uri, replaceExisting: Boolean) {
         if (busy || selection.isEmpty()) return
         finishEdit()
         val mark = watermark.copy(enabled = true)
-        val overrides = watermarkOverrides.toMap()
+        val perPhoto = selection.associateWith { id ->
+            val previous = store.getString("watermark-photo:$id", null)?.let(WatermarkSpec::read)
+            val defaults = if (id == source?.toString()) mark else mark.copy(cameraOverride = "", settingsOverride = "")
+            if (replaceExisting || previous == null) defaults else previous.copy(enabled = true)
+        }
+        val edit = store.edit()
+        perPhoto.forEach { (id, spec) -> edit.putString("watermark-photo:$id", spec.encode()) }
+        edit.apply()
         val format = exportFormat
         val compression = quality
         val space = exportSpace
@@ -853,11 +942,12 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                                 try {
                                     val file = PhotoFile.identify(original, name)
                                     val edits = editSaver.get(id) ?: Edits()
-                                    val values = overrides[id]
-                                    val spec = mark.copy(cameraOverride = values?.first.orEmpty(), settingsOverride = values?.second.orEmpty())
+                                    val spec = perPhoto.getValue(id)
+                                    val asset = if (spec.logo == mark.logo) logo else readLogo(spec.logo)
                                     val temp = File.createTempFile("watermark-", ".${format.extension}", cache)
                                     try {
-                                        file.export(temp, edits, format, compression, space, spec, logo)
+                                        try { file.export(temp, edits, format, compression, space, spec, asset) }
+                                        finally { if (asset !== logo) asset?.recycle() }
                                         val label = name.substringBeforeLast('.') + "-清影." + format.extension
                                         val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
                                             ?: throw IOException("无法创建目标照片")
@@ -998,6 +1088,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val project = uri to value
         if (savedProject == project) return
         editSaver.enqueue(uri, value, markRecent = true)
+        thumbnailRevisions[uri] = thumbnailRevision(uri) + 1
         savedProject = project
     }
 
@@ -1022,7 +1113,20 @@ internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap 
 
 internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal, edge) ?: return null
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(), signal, edge, false) ?: return null
+    val bitmap = Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
+    if (overlay < 0) return bitmap
+    val mask = renderMaskOverlay(proxy, overlay, signal, edge) ?: return bitmap
+    val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+    android.graphics.Canvas(result).drawBitmap(mask, 0f, 0f, null)
+    bitmap.recycle()
+    mask.recycle()
+    return result
+}
+
+internal fun Edits.renderMaskOverlay(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
+    val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal, edge, true) ?: return null
     return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 

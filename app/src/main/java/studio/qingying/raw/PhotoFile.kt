@@ -23,6 +23,11 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         else -> NativeRaw.filePreview(file.absolutePath, kind, edge)
     }
 
+    fun buildTileStore(output: File, signal: android.os.CancellationSignal) {
+        fun write(bitmap: Bitmap?) = NativeRaw.buildTileStore(file.absolutePath, bitmap, kind, output.absolutePath, signal)
+        if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+    }
+
     val metadata: ShotMetadata by lazy { ShotMetadata.read(file) }
 
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,

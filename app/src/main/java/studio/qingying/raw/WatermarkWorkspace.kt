@@ -45,11 +45,11 @@ internal fun WatermarkWorkspace(model: EditorModel, frame: Proxy, fromExport: Bo
     val logo by produceState<Bitmap?>(null, draft.logo) {
         value = withContext(Dispatchers.IO) { readLogo(draft.logo) }
     }
-    val preview by produceState<Bitmap?>(null, image, draft, metadata, logo) {
+    var showComposition by remember(frame) { mutableStateOf(true) }
+    val artwork by produceState<WatermarkLayer?>(null, image, draft, metadata, logo) {
         val source = image ?: return@produceState
         value = withContext(Dispatchers.Default) {
-            val layout = WatermarkLayout.build(draft, metadata, source.width, source.height, logo)
-            try { layout.composite(source) } finally { layout.stamp.recycle() }
+            WatermarkLayout.build(draft, metadata, source.width, source.height, logo)
         }
     }
     val scope = rememberCoroutineScope()
@@ -61,12 +61,13 @@ internal fun WatermarkWorkspace(model: EditorModel, frame: Proxy, fromExport: Bo
             catch (error: Exception) { Toast.makeText(context, error.localizedMessage ?: "图形不可读取", Toast.LENGTH_SHORT).show() }
         }
     }
+    var replaceExisting by remember { mutableStateOf(false) }
     var chooseBatch by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf(setOf<String>()) }
     val chooseFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { directory ->
         if (directory != null) {
             model.applyWatermark(draft)
-            model.exportWatermarkedBatch(selection.toList(), directory)
+            model.exportWatermarkedBatch(selection.toList(), directory, replaceExisting)
             close()
         }
     }
@@ -83,17 +84,20 @@ internal fun WatermarkWorkspace(model: EditorModel, frame: Proxy, fromExport: Bo
                     TextButton(onClick = { chooseBatch = true }) { Text("批量导出") }
                     Button(onClick = { model.applyWatermark(draft); close() }, modifier = Modifier.padding(end = 4.dp)) { Text("应用") }
                 }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FilterChip(showComposition, { showComposition = !showComposition }, label = { Text("成品预览") })
+                }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     val wide = maxWidth > maxHeight && maxWidth >= 600.dp
                     if (wide) {
                         Row(Modifier.fillMaxSize()) {
-                            WatermarkPreview(preview, draft, { draft = it }, Modifier.weight(1f).fillMaxHeight())
+                            WatermarkPreview(image, artwork.takeIf { showComposition }, draft, { draft = it }, Modifier.weight(1f).fillMaxHeight())
                             WatermarkControls(draft, metadata, fromExport, model.exportFormat, { draft = it },
                                 { openLogo.launch(arrayOf("image/png")) }, Modifier.width(342.dp).fillMaxHeight())
                         }
                     } else {
                         Column(Modifier.fillMaxSize()) {
-                            WatermarkPreview(preview, draft, { draft = it }, Modifier.weight(1f).fillMaxWidth())
+                            WatermarkPreview(image, artwork.takeIf { showComposition }, draft, { draft = it }, Modifier.weight(1f).fillMaxWidth())
                             WatermarkControls(draft, metadata, fromExport, model.exportFormat, { draft = it },
                                 { openLogo.launch(arrayOf("image/png")) }, Modifier.weight(1.15f).fillMaxWidth())
                         }
@@ -107,6 +111,10 @@ internal fun WatermarkWorkspace(model: EditorModel, frame: Proxy, fromExport: Bo
         title = { Text("选择批量导出的照片") },
         text = {
             Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(replaceExisting, { replaceExisting = it })
+                    Text("覆盖照片已有水印配置")
+                }
                 val photos = model.catalog.photos
                 if (photos.isEmpty()) Text("请先将照片加入图库")
                 for (photo in photos) {
@@ -131,7 +139,7 @@ internal fun WatermarkWorkspace(model: EditorModel, frame: Proxy, fromExport: Bo
 }
 
 @Composable
-private fun WatermarkPreview(bitmap: Bitmap?, draft: WatermarkSpec, change: (WatermarkSpec) -> Unit, modifier: Modifier) {
+private fun WatermarkPreview(bitmap: Bitmap?, layer: WatermarkLayer?, draft: WatermarkSpec, change: (WatermarkSpec) -> Unit, modifier: Modifier) {
     val current by rememberUpdatedState(draft)
     val apply by rememberUpdatedState(change)
     BoxWithConstraints(modifier.background(Color(0xff101011)), contentAlignment = Alignment.Center) {
@@ -139,12 +147,18 @@ private fun WatermarkPreview(bitmap: Bitmap?, draft: WatermarkSpec, change: (Wat
             CircularProgressIndicator()
             return@BoxWithConstraints
         }
-        val aspect = bitmap.width.toFloat() / bitmap.height
+        val short = minOf(bitmap.width, bitmap.height)
+        val border = ((layer?.border ?: 0f) * short).roundToInt()
+        val footer = ((layer?.footer ?: 0f) * short).roundToInt()
+        val widthPx = bitmap.width + 2 * border
+        val heightPx = bitmap.height + 2 * border + footer
+        val aspect = widthPx.toFloat() / heightPx
         val width = minOf(maxWidth, maxHeight * aspect)
         val height = width / aspect
-        val canDrag = draft.template.overlay
-        Image(remember(bitmap) { bitmap.asImageBitmap() }, "水印照片预览",
-            Modifier.size(width, height).then(if (canDrag) Modifier.pointerInput(Unit) {
+        val canDrag = draft.template.overlay && layer != null
+        Box(Modifier.size(width, height)
+            .background(layer?.let { Color(it.background) } ?: Color.Transparent)
+            .then(if (canDrag) Modifier.pointerInput(Unit) {
                 var x = 0f
                 var y = 0f
                 detectDragGestures(
@@ -159,7 +173,17 @@ private fun WatermarkPreview(bitmap: Bitmap?, draft: WatermarkSpec, change: (Wat
                     y = (y + delta.y / size.height).coerceIn(-1f, 1f)
                     apply(current.copy(offsetX = x, offsetY = y))
                 }
-            } else Modifier), contentScale = ContentScale.Fit)
+            } else Modifier)) {
+            Image(remember(bitmap) { bitmap.asImageBitmap() }, "水印照片预览",
+                Modifier.offset(width * border / widthPx, height * border / heightPx)
+                    .size(width * bitmap.width / widthPx, height * bitmap.height / heightPx),
+                contentScale = ContentScale.FillBounds)
+            if (layer != null) {
+                Image(remember(layer) { layer.stamp.asImageBitmap() }, null,
+                    Modifier.offset(width * layer.left, height * layer.top)
+                        .size(width * layer.width, height * layer.height), contentScale = ContentScale.FillBounds)
+            }
+        }
     }
 }
 
