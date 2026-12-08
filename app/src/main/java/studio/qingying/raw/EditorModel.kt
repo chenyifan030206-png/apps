@@ -111,6 +111,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private var editorSequence: List<String> = emptyList()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
+    private val thumbnailRevisions = androidx.compose.runtime.mutableStateMapOf<String, Long>()
+    fun thumbnailRevision(uri: String): Long = thumbnailRevisions[uri] ?: 0L
+    private val thumbnailMemory = object : android.util.LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
     private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
     private val watermarkOverrides = mutableMapOf<String, Pair<String, String>>()
     var watermark by mutableStateOf(WatermarkSpec.read(store.getString("watermark-preset", null)))
@@ -350,14 +355,20 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun thumbnail(photo: LibraryPhoto): Bitmap? = withContext(thumbnailDispatcher) {
         val saved = editSaver.get(photo.uri)?.json()?.toString()
-        val hash = MessageDigest.getInstance("SHA-256").digest((photo.uri + "\n" + saved.orEmpty()).toByteArray())
+        val hash = MessageDigest.getInstance("SHA-256").digest(("v22-256\n" + photo.uri + "\n" + saved.orEmpty()).toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         val file = File(thumbnailDir, "$hash.png")
         try {
-            if (file.isFile) BitmapFactory.decodeFile(file.path)?.let { return@withContext it }
-            val (_, frame) = readTransient(Uri.parse(photo.uri))
+            thumbnailMemory.get(hash)?.let { return@withContext it }
+            if (file.isFile) BitmapFactory.decodeFile(file.path)?.let {
+                thumbnailMemory.put(hash, it)
+                return@withContext it
+            }
+            val (name, original) = stagePhoto(Uri.parse(photo.uri))
+            val frame = try { PhotoFile.identify(original, name).preview(256) } finally { original.delete() }
             val state = saved?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
-            val bitmap = state.professionalPreview(frame.reduced(235))
+            val bitmap = state.professionalPreview(frame)
+            thumbnailMemory.put(hash, bitmap)
             runCatching {
                 val temp = File.createTempFile("preview-", ".part", thumbnailDir)
                 try {
@@ -1006,6 +1017,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val project = uri to value
         if (savedProject == project) return
         editSaver.enqueue(uri, value, markRecent = true)
+        thumbnailRevisions[uri] = thumbnailRevision(uri) + 1
         savedProject = project
     }
 

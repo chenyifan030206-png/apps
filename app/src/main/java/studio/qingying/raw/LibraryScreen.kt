@@ -157,7 +157,7 @@ internal fun PhotoLibrary(model: EditorModel, modifier: Modifier = Modifier) {
             LazyVerticalGrid(GridCells.Adaptive(136.dp), Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(photos, key = LibraryPhoto::uri) { photo ->
+                items(photos, key = LibraryPhoto::uri, contentType = { "photo" }) { photo ->
                     LibraryCard(model, photo, photo.uri in selected, {
                         if (selected.isNotEmpty()) toggle(photo.uri)
                         else model.open(Uri.parse(photo.uri), restore = true)
@@ -195,7 +195,7 @@ internal fun PhotoLibrary(model: EditorModel, modifier: Modifier = Modifier) {
 @Composable
 private fun LibraryCard(model: EditorModel, photo: LibraryPhoto, selected: Boolean, open: () -> Unit,
                         select: () -> Unit, rate: () -> Unit) {
-    val thumbnail by produceState<Bitmap?>(null, photo.uri, photo.edited) { value = model.thumbnail(photo) }
+    val thumbnail by produceState<Bitmap?>(null, photo.uri, model.thumbnailRevision(photo.uri)) { value = model.thumbnail(photo) }
     Surface(color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
         shape = MaterialTheme.shapes.medium) {
         Column {
