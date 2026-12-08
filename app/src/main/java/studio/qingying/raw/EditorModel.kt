@@ -202,7 +202,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         preview(null)
         photoTool = null
         if (page != 8) clearMaskInteraction()
-        else selectedMask?.let { inspectMask(it) }
+        else {
+            val eligible = edits.masks.filter { layer -> layer.shapes.none { it.type.repair } }
+            val selected = eligible.find { it.id == selectedMask } ?: eligible.lastOrNull()
+            selected?.let { inspectMask(it.id) }
+        }
         if (recentTool != page) {
             recentTool = page
             store.edit().putInt("editor-tool", page).apply()
