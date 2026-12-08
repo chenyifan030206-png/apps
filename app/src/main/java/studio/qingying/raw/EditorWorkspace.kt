@@ -37,7 +37,7 @@ private val lightParameters = listOf("曝光", "对比度", "高光", "阴影", 
 @Composable
 internal fun EditorWorkspace(
     frame: Proxy, model: EditorModel, original: Boolean, editing: Boolean, focused: String?,
-    select: (Int) -> Unit, focus: (String?) -> Unit, close: () -> Unit, modifier: Modifier
+    select: (Int) -> Unit, focus: (String?) -> Unit, close: () -> Unit, watermark: () -> Unit, modifier: Modifier
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -139,10 +139,10 @@ internal fun EditorWorkspace(
                 }
                 if (wide) Row {
                     handle()
-                    WorkspaceTools(model, editing, focused, select, focus, close, true, Modifier.weight(1f))
+                    WorkspaceTools(model, editing, focused, select, focus, close, watermark, true, Modifier.weight(1f))
                 } else Column {
                     handle()
-                    WorkspaceTools(model, editing, focused, select, focus, close, false, Modifier.weight(1f))
+                    WorkspaceTools(model, editing, focused, select, focus, close, watermark, false, Modifier.weight(1f))
                 }
             }
         }
@@ -156,7 +156,7 @@ internal fun EditorWorkspace(
 @Composable
 private fun WorkspaceTools(model: EditorModel, editing: Boolean, focused: String?,
                            select: (Int) -> Unit, focus: (String?) -> Unit, close: () -> Unit,
-                           wide: Boolean, modifier: Modifier) {
+                           watermark: () -> Unit, wide: Boolean, modifier: Modifier) {
     var more by remember { mutableStateOf(false) }
     val page = model.recentTool
     val scroll = key(page) { rememberScrollState() }
@@ -178,6 +178,7 @@ private fun WorkspaceTools(model: EditorModel, editing: Boolean, focused: String
             TextButton(onClick = { select(5) }) { Text("裁剪") }
             TextButton(onClick = { select(page) }) { Text("编辑") }
             TextButton(onClick = { select(8) }) { Text("蒙版") }
+            TextButton(onClick = watermark) { Text("水印") }
             extras()
         } else Row(modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -188,6 +189,7 @@ private fun WorkspaceTools(model: EditorModel, editing: Boolean, focused: String
             TextButton(onClick = { select(5) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("裁剪") }
             TextButton(onClick = { select(page) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("编辑") }
             TextButton(onClick = { select(8) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("蒙版") }
+            TextButton(onClick = watermark, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("水印") }
             extras()
         }
         return

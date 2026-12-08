@@ -163,7 +163,7 @@ private fun Studio(model: EditorModel) {
                     model.preview(null)
                     model.clearMaskInteraction()
                 }
-            }, Modifier.weight(1f).fillMaxWidth())
+            }, { watermarkFromExport = false; showWatermark = true }, Modifier.weight(1f).fillMaxWidth())
         }
         if (!inEditor && model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!inEditor && model.status.isNotEmpty()) Text(model.status, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),

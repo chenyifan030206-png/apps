@@ -118,14 +118,15 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
-    private val watermarkOverrides = mutableMapOf<String, Pair<String, String>>()
     var watermark by mutableStateOf(WatermarkSpec.read(store.getString("watermark-preset", null)))
         private set
 
     fun applyWatermark(value: WatermarkSpec) {
         watermark = value
-        source?.let { watermarkOverrides[it.toString()] = value.cameraOverride to value.settingsOverride }
-        store.edit().putString("watermark-preset", value.encode()).apply()
+        val global = value.copy(enabled = false, cameraOverride = "", settingsOverride = "")
+        val editor = store.edit().putString("watermark-preset", global.encode())
+        source?.let { editor.putString("watermark-photo:$it", value.encode()) }
+        editor.apply()
     }
 
     suspend fun watermarkMetadata(): ShotMetadata {
@@ -493,9 +494,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 staged = null
                 title = loaded.first
                 edits = editSaver.get(uri.toString()) ?: Edits()
-                val overrides = watermarkOverrides[uri.toString()]
-                watermark = watermark.copy(enabled = false, cameraOverride = overrides?.first.orEmpty(),
-                    settingsOverride = overrides?.second.orEmpty())
+                val savedWatermark = store.getString("watermark-photo:$uri", null)
+                watermark = if (savedWatermark != null) WatermarkSpec.read(savedWatermark)
+                    else WatermarkSpec.read(store.getString("watermark-preset", null)).copy(enabled = false)
                 versions = readVersions(uri)
                 selectedMask = null
                 clearMaskInteraction()
@@ -886,11 +887,18 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun exportWatermarkedBatch(selection: List<String>, directory: Uri) {
+    fun exportWatermarkedBatch(selection: List<String>, directory: Uri, replaceExisting: Boolean) {
         if (busy || selection.isEmpty()) return
         finishEdit()
         val mark = watermark.copy(enabled = true)
-        val overrides = watermarkOverrides.toMap()
+        val perPhoto = selection.associateWith { id ->
+            val previous = store.getString("watermark-photo:$id", null)?.let(WatermarkSpec::read)
+            val defaults = if (id == source?.toString()) mark else mark.copy(cameraOverride = "", settingsOverride = "")
+            if (replaceExisting || previous == null) defaults else previous.copy(enabled = true)
+        }
+        val edit = store.edit()
+        perPhoto.forEach { (id, spec) -> edit.putString("watermark-photo:$id", spec.encode()) }
+        edit.apply()
         val format = exportFormat
         val compression = quality
         val space = exportSpace
@@ -910,11 +918,12 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                                 try {
                                     val file = PhotoFile.identify(original, name)
                                     val edits = editSaver.get(id) ?: Edits()
-                                    val values = overrides[id]
-                                    val spec = mark.copy(cameraOverride = values?.first.orEmpty(), settingsOverride = values?.second.orEmpty())
+                                    val spec = perPhoto.getValue(id)
+                                    val asset = if (spec.logo == mark.logo) logo else readLogo(spec.logo)
                                     val temp = File.createTempFile("watermark-", ".${format.extension}", cache)
                                     try {
-                                        file.export(temp, edits, format, compression, space, spec, logo)
+                                        try { file.export(temp, edits, format, compression, space, spec, asset) }
+                                        finally { if (asset !== logo) asset?.recycle() }
                                         val label = name.substringBeforeLast('.') + "-清影." + format.extension
                                         val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
                                             ?: throw IOException("无法创建目标照片")

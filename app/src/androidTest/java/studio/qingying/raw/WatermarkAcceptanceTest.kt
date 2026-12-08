@@ -49,7 +49,7 @@ class WatermarkAcceptanceTest {
         val base = Edits().professionalPreview(proxy)
         assertEquals(240, base.width)
         assertEquals(360, base.height)
-        assertEquals("Sony A7C II", photo.metadata.camera)
+        assertEquals("Sony α7C II", photo.metadata.camera)
         assertTrue(photo.metadata.settings, photo.metadata.settings.contains("1/250 s"))
         val exports = mutableSetOf<String>()
         val logo = Bitmap.createBitmap(100, 30, Bitmap.Config.ARGB_8888).apply {
@@ -122,7 +122,7 @@ class WatermarkAcceptanceTest {
         assertTrue(source.isFile)
         val before = digest(source)
         val photo = PhotoFile.identify(source, source.name)
-        assertEquals("Sony A7C II", photo.metadata.camera)
+        assertEquals("Sony α7C II", photo.metadata.camera)
         assertTrue(photo.metadata.settings.isNotBlank())
         val edits = Edits(ev = .4f)
         val proxy = photo.preview()
