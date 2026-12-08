@@ -63,13 +63,14 @@ inline Matrix display_matrix(float ev, float warmth, float tint) {
     return m;
 }
 
-inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highlights, bool scene_referred = true, bool limit_gamut = true) {
+inline Rgb display_linear_with_exponent(Rgb rgb, float exponent, float shadows, float highlights,
+                                        bool scene_referred, bool limit_gamut) {
     const float y = rgb[0] * 0.212639f + rgb[1] * 0.715169f + rgb[2] * 0.072192f;
     if (y <= 1e-7f) return {};
     const float low = 1.f / (1.f + 8.f * y);
     const float high = y / (y + 0.45f);
     const float adjusted = y * std::exp2(shadows * low + highlights * high);
-    const float shaped = 0.18f * std::pow(adjusted / 0.18f, std::exp2(0.55f * contrast));
+    const float shaped = 0.18f * std::pow(adjusted / 0.18f, exponent);
     const float d = shaped - 0.65f;
     const float mapped = !scene_referred ? std::min(shaped, 1.f)
         : d <= 0.f ? shaped : 0.65f + 0.35f * d / (0.35f + d);
@@ -82,6 +83,11 @@ inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highligh
     if (high_channel > 1.f) chroma = std::min(chroma, (1.f - mapped) / (high_channel - mapped));
     for (auto& v : rgb) v = mapped + (v - mapped) * chroma;
     return rgb;
+}
+
+inline Rgb display_linear(Rgb rgb, float contrast, float shadows, float highlights,
+                          bool scene_referred = true, bool limit_gamut = true) {
+    return display_linear_with_exponent(rgb, std::exp2(0.55f * contrast), shadows, highlights, scene_referred, limit_gamut);
 }
 
 inline float encode_srgb(float v) {

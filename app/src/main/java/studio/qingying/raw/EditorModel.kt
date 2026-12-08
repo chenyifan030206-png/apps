@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -16,6 +18,8 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -82,7 +86,7 @@ internal object NativeRaw {
                              highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                                    highlights: Float, crop: Int, pro: FloatArray?): IntArray
+                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?): IntArray?
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -129,6 +133,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val undoStack = ArrayDeque<Edits>()
     private val redoStack = ArrayDeque<Edits>()
     private var gestureStart: Edits? = null
+    private var autosave: Job? = null
+    private var lastAdjustmentMs = 0L
+    private var savedProject: Pair<String, Edits>? = null
     var dragPreview by mutableStateOf(false)
         private set
     var selectedMask by mutableStateOf<String?>(null)
@@ -680,11 +687,28 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         if (gestureStart == null) gestureStart = edits
         dragPreview=true
         edits = value
-        saveEdits(value)
+        scheduleAutosave()
+    }
+
+    private fun scheduleAutosave() {
+        val quietMs = 350L
+        lastAdjustmentMs = SystemClock.uptimeMillis()
+        if (autosave?.isActive == true) return
+        autosave = viewModelScope.launch {
+            var remaining = quietMs
+            do {
+                delay(remaining)
+                remaining = quietMs - (SystemClock.uptimeMillis() - lastAdjustmentMs)
+            } while (remaining > 0L)
+            saveEdits(edits)
+        }
     }
 
     fun finishEdit() {
+        autosave?.cancel()
+        autosave = null
         gestureStart?.let {
+            saveEdits(edits)
             if (it != edits) {
                 if (undoStack.size == 64) undoStack.removeFirst()
                 undoStack.addLast(it)
@@ -860,7 +884,10 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     private fun saveEdits(value: Edits) {
         val uri = source?.toString() ?: return
+        val project = uri to value
+        if (savedProject == project) return
         store.edit().putString("last", uri).putString(uri, value.json().toString()).apply()
+        savedProject = project
     }
 
     private fun refreshHistory() {
@@ -874,9 +901,12 @@ internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
     return Bitmap.createBitmap(pixels, proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
 }
 
-internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap {
+internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap =
+    checkNotNull(renderPreview(proxy, overlay, null))
+
+internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?): Bitmap? {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay))
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal) ?: return null
     return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 

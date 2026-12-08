@@ -27,13 +27,15 @@ internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun submit(frame: Proxy, edits: Edits) {
-        renderer.state = PreviewState(frame, edits)
+    fun submit(frame: Proxy, edits: Edits, zoom: Float, panX: Float, panY: Float) {
+        val next = PreviewState(frame, edits, zoom, panX, panY)
+        if (renderer.state == next) return
+        renderer.state = next
         requestRender()
     }
 }
 
-private data class PreviewState(val frame: Proxy, val edits: Edits)
+private data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float)
 
 private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Renderer {
     @Volatile var state: PreviewState? = null
@@ -42,7 +44,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
     private var texture = 0
     private var width = 0
     private var height = 0
-    private var locations = IntArray(7)
+    private var locations = IntArray(8)
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         guarded {
@@ -58,7 +60,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
             val status = IntArray(1)
             GL.glGetProgramiv(program, GL.GL_LINK_STATUS, status, 0)
             check(status[0] == GL.GL_TRUE) { GL.glGetProgramInfoLog(program) }
-            locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred").map {
+            locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement").map {
                 GL.glGetUniformLocation(program, it)
             }.toIntArray()
             GL.glGenTextures(1, status, 0)
@@ -118,8 +120,13 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
             val scale = min(width.toFloat() / cw, height.toFloat() / ch)
             val vw = (cw * scale).roundToInt()
             val vh = (ch * scale).roundToInt()
-            GL.glViewport((width - vw) / 2, (height - vh) / 2, vw, vh)
-            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            val left = (width - vw) / 2
+            val bottom = (height - vh) / 2
+            GL.glViewport(0, 0, width, height)
+            GL.glUniform4f(locations[7], vw * current.zoom / width, vh * current.zoom / height,
+                (2f * (left + vw * .5f + current.panX) - width) / width,
+                (2f * (bottom + vh * .5f - current.panY) - height) / height)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }
@@ -148,9 +155,10 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
 
 private const val vertexSource = """#version 300 es
 out vec2 uv;
+uniform vec4 placement;
 void main() {
-    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
-    gl_Position = vec4(p, 0.0, 1.0);
+    vec2 p = vec2((gl_VertexID & 1) == 1 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0);
+    gl_Position = vec4(p * placement.xy + placement.zw, 0.0, 1.0);
     uv = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
 }
 """

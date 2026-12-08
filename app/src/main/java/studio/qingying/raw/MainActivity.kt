@@ -30,6 +30,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 private val amber = Color(0xFFE6AE65)
@@ -77,6 +80,14 @@ private fun Studio(model: EditorModel) {
     val inEditor = frame != null && !model.inLibrary
     val photo = model.currentPhoto
     BackHandler(inEditor) { model.showLibrary() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, model) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) model.finishEdit()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         if (!inEditor) {
@@ -105,7 +116,6 @@ private fun Studio(model: EditorModel) {
                 val wide = maxWidth >= 440.dp && maxWidth > maxHeight
                 val maxWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
                 val maxHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-                val edit = model.previewOverride ?: model.edits
                 fun select(index: Int) {
                     model.finishEdit()
                     model.preview(null)
@@ -116,7 +126,7 @@ private fun Studio(model: EditorModel) {
                 if (wide) {
                     val width = (maxWidth * sideFraction).coerceIn(210.dp, (maxWidth * .56f).coerceAtLeast(210.dp))
                     Row(Modifier.fillMaxSize()) {
-                        key(frame) { PhotoViewport(frame, edit, model, original, Modifier.weight(1f).fillMaxHeight()) }
+                        key(frame) { PhotoViewport(frame, model, original, Modifier.weight(1f).fillMaxHeight()) }
                         PanelHandle(true, collapsed, onClick = { collapsed = !collapsed }, onDrag = {
                             collapsed = false
                             sideFraction = (sideFraction - it / maxWidthPx).coerceIn(.30f, .56f)
@@ -127,7 +137,7 @@ private fun Studio(model: EditorModel) {
                     val height = (maxHeight * panelFraction)
                         .coerceIn(165.dp, (maxHeight - 115.dp).coerceAtLeast(165.dp))
                     Column(Modifier.fillMaxSize()) {
-                        key(frame) { PhotoViewport(frame, edit, model, original, Modifier.weight(1f).fillMaxWidth()) }
+                        key(frame) { PhotoViewport(frame, model, original, Modifier.weight(1f).fillMaxWidth()) }
                         PanelHandle(false, collapsed, onClick = { collapsed = !collapsed }, onDrag = {
                             collapsed = false
                             panelFraction = (panelFraction - it / maxHeightPx).coerceIn(.23f, .70f)
@@ -309,11 +319,12 @@ private fun Tools(model: EditorModel, page: Int, select: (Int) -> Unit, modifier
 internal fun EditSlider(label: String, current: Float, range: ClosedFloatingPointRange<Float>,
                        enabled: Boolean, unit: String, update: (Float) -> Unit, finish: () -> Unit, reset: Float = 0f) {
     var input by remember { mutableStateOf<String?>(null) }
+    val formatted = remember(current) { current.decimals() }
     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.width(87.dp), style = MaterialTheme.typography.bodyMedium)
         Slider(current, update, Modifier.weight(1f), enabled = enabled, valueRange = range, onValueChangeFinished = finish)
-        TextButton(onClick = { input = current.decimals() }, enabled = enabled,
-            modifier = Modifier.width(91.dp)) { Text(current.decimals() + unit, maxLines = 1) }
+        TextButton(onClick = { input = formatted }, enabled = enabled,
+            modifier = Modifier.width(91.dp)) { Text(formatted + unit, maxLines = 1) }
     }
     val text = input
     if (text != null) {

@@ -133,6 +133,15 @@ public:
     std::array<float,11> g{0.f,0.f,0.f,0.f,0.f,0.f,1.f,1.f,0.f,0.f,0.f};
     int overlay=-1;
     bool has_layers() const { return !layers.empty(); }
+    bool samples_neighbors() const {
+        return std::any_of(layers.begin(), layers.end(), [](const Layer& layer) {
+            return layer.visible && (layer.values[7] || layer.values[8] || layer.values[10] ||
+                layer.values[11] || layer.values[12] ||
+                std::any_of(layer.shapes.begin(), layer.shapes.end(), [](const Shape& shape) {
+                    return (shape.type == 6 || shape.type == 7) && !shape.points.empty();
+                }));
+        });
+    }
     int turns() const { return int(g[1])&3; }
     bool transform() const { return g[0]!=0.f || turns() || g[2] || g[3] || g[8] || g[9] || g[10]; }
 

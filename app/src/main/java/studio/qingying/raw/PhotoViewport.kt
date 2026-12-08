@@ -2,6 +2,7 @@ package studio.qingying.raw
 
 import android.app.ActivityManager
 import android.graphics.Bitmap
+import android.os.CancellationSignal
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -29,15 +30,74 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.time.TimeSource
+import kotlin.time.Duration.Companion.milliseconds
 
 private val photoBackground = Color(0xFF101010)
 
+private data class PreviewRequest(val edits: Edits, val overlay: Int, val interactive: Boolean) {
+    fun accepts(other: PreviewRequest): Boolean = this == other ||
+        (interactive && other.interactive && overlay == other.overlay &&
+            edits.crop == other.edits.crop && edits.geometry == other.edits.geometry)
+}
+
 @Composable
-internal fun PhotoViewport(frame: Proxy, edits: Edits, model: EditorModel, original: Boolean, modifier: Modifier) {
+private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bitmap?> {
+    val latest = rememberUpdatedState(request)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    return produceState<Bitmap?>(null, frame, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val proxies = mutableMapOf<Int, Proxy>()
+            var edge = 352
+            var active: Pair<PreviewRequest, CancellationSignal>? = null
+            snapshotFlow { latest.value }.onEach { next ->
+                active?.let { (running, signal) ->
+                    if (next == null || !next.accepts(running)) signal.cancel()
+                }
+            }.conflate().collect { requested ->
+                if (requested == null) return@collect
+                val signal = CancellationSignal()
+                active = requested to signal
+                val start = TimeSource.Monotonic.markNow()
+                val bitmap = try {
+                    coroutineScope {
+                        val job = async(Dispatchers.Default) {
+                            val input = if (requested.interactive) proxies.getOrPut(edge) { frame.reduced(edge) } else frame
+                            requested.edits.renderPreview(input, requested.overlay, signal)
+                        }
+                        try {
+                            job.await()
+                        } finally {
+                            signal.cancel()
+                        }
+                    }
+                } finally {
+                    active = null
+                } ?: return@collect
+                val elapsed = start.elapsedNow()
+                if (requested.interactive) {
+                    if (elapsed > 40.milliseconds) edge = 256
+                    else if (elapsed < 14.milliseconds) edge = 352
+                }
+                // Keep motion visible while dragging and discard results for an outdated view.
+                if (latest.value?.accepts(requested) == true) value = bitmap else bitmap.recycle()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, modifier: Modifier) {
+    val edits = model.previewOverride ?: model.edits
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val supportsGl = remember(context) {
@@ -50,7 +110,8 @@ internal fun PhotoViewport(frame: Proxy, edits: Edits, model: EditorModel, origi
     val before = original || holding
     val overlay = edits.masks.indexOfFirst { it.id == model.overlayMask }
     val professional = edits.pro != Pros() || edits.geometry != Geometry() || edits.masks.isNotEmpty()
-    val reduced = remember(frame) { frame.reduced(440) }
+    val displayOnGpu = !fallback && !professional
+    val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, overlay, model.dragPreview))
     val neutral by produceState<Bitmap?>(null, frame) {
         value = withContext(Dispatchers.Default) { Edits().professionalPreview(frame) }
     }
@@ -61,36 +122,29 @@ internal fun PhotoViewport(frame: Proxy, edits: Edits, model: EditorModel, origi
         if (edits.geometry.turns % 2 == 1) crop[3] to crop[2] else crop[2] to crop[3]
     }
     Box(modifier.background(photoBackground).clipToBounds()) {
-        Box(Modifier.fillMaxSize().graphicsLayer {
+        if (displayOnGpu) {
+            var surface by remember { mutableStateOf<GpuPreview?>(null) }
+            AndroidView(factory = {
+                GpuPreview(it) { fallback = true }.also { view -> surface = view }
+            }, update = { it.submit(frame, edits, zoom, pan.x, pan.y) }, modifier = Modifier.fillMaxSize())
+            DisposableEffect(surface, lifecycle) {
+                val view = surface
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) view?.onResume()
+                    if (event == Lifecycle.Event.ON_PAUSE) view?.onPause()
+                }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer); view?.onPause() }
+            }
+        }
+        if (!displayOnGpu || before) Box(Modifier.fillMaxSize().graphicsLayer {
             scaleX = zoom
             scaleY = zoom
             translationX = pan.x
             translationY = pan.y
         }) {
-            if (!fallback && !professional && zoom == 1f) {
-                var surface by remember { mutableStateOf<GpuPreview?>(null) }
-                AndroidView(factory = {
-                    GpuPreview(it) { fallback = true }.also { view -> surface = view }
-                }, update = { it.submit(frame, edits) }, modifier = Modifier.fillMaxSize())
-                DisposableEffect(surface, lifecycle) {
-                    val view = surface
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) view?.onResume()
-                        if (event == Lifecycle.Event.ON_PAUSE) view?.onPause()
-                    }
-                    lifecycle.addObserver(observer)
-                    onDispose { lifecycle.removeObserver(observer); view?.onPause() }
-                }
-            } else {
-                val drag = model.dragPreview && zoom == 1f
-                val bitmap by produceState<Bitmap?>(null, frame, edits, overlay, drag) {
-                    value = withContext(Dispatchers.Default) {
-                        edits.professionalPreview(if (drag) reduced else frame, overlay)
-                    }
-                }
-                (bitmap ?: neutral)?.let {
-                    Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                }
+            if (!displayOnGpu) (bitmap ?: neutral)?.let {
+                Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             }
             if (before) neutral?.let {
                 Image(it.asImageBitmap(), "修改前的照片", Modifier.fillMaxSize().background(photoBackground), contentScale = ContentScale.Fit)

@@ -301,25 +301,32 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
         jint width, jint height, jboolean scene_referred, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro) {
-    return guarded<jintArray>(env,[&] {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal) {
+    return guarded<jintArray>(env,[&]() -> jintArray {
+        const auto is_cancelled = signal ? env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z") : nullptr;
+        const auto cancelled = [&] { return is_cancelled && env->CallBooleanMethod(signal, is_cancelled); };
+        if (cancelled()) return nullptr;
         check_size(width,height);
         PreviewFrame frame{copy_floats(env,rgb),copy_floats(env,alpha),width,height,bool(scene_referred),alpha!=nullptr};
         if (frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
             throw std::runtime_error("预览输入尺寸无效");
         Parameters edits{ev,warmth,tint,contrast,shadows,highlights,crop,copy_floats(env,pro)};
-        const OutputImage<PreviewFrame> output(frame,edits);
+        const OutputImage<PreviewFrame> output(frame,edits,true);
         const auto& area=output.crop;
         const float scale=std::min(1.f,850.f/std::max(area.w,area.h));
         const int w=std::max(1,int(std::lround(area.w*scale)));
         const int h=std::max(1,int(std::lround(area.h*scale)));
         std::vector<jint> pixels(size_t(w)*h+2);
         pixels[0]=w; pixels[1]=h;
-        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-            const auto p=output.pixel((2*x+1)*area.w/(2*w),(2*y+1)*area.h/(2*h));
-            const auto v=preview_over_white(p.rgb,p.alpha);
-            pixels[2+size_t(y)*w+x]=static_cast<jint>(0xff000000u|(encode(v[0])<<16)|(encode(v[1])<<8)|encode(v[2]));
+        for (int y=0;y<h;++y) {
+            if (y % 8 == 0 && cancelled()) return nullptr;
+            for (int x=0;x<w;++x) {
+                const auto p=output.pixel((2*x+1)*area.w/(2*w),(2*y+1)*area.h/(2*h));
+                const auto v=preview_over_white(p.rgb,p.alpha);
+                pixels[2+size_t(y)*w+x]=static_cast<jint>(0xff000000u|(encode(v[0])<<16)|(encode(v[1])<<8)|encode(v[2]));
+            }
         }
+        if (cancelled()) return nullptr;
         const auto a=env->NewIntArray(jsize(pixels.size()));
         if(a) env->SetIntArrayRegion(a,0,jsize(pixels.size()),pixels.data());
         return a;

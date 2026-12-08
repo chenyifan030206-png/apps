@@ -94,6 +94,11 @@ public:
         return enabled_;
     }
 
+    bool samples_neighbors() const {
+        return active() && (val(Texture) || val(Clarity) || val(Dehaze) || val(SoftLight) || val(Bloom) ||
+            val(Halation) || val(SoftFocus) || val(Sharpen) || val(Denoise) || val(ChromaNoise));
+    }
+
     template<class Sample>
     Rgb apply(Rgb p, int x, int y, int w, int h, float u, float v, Sample sample) const {
         if (!active()) return p;
