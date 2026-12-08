@@ -48,7 +48,7 @@ internal fun rememberStats(frame: Proxy?, edits: Edits): PhotoStats? {
     return produceState<PhotoStats?>(null, frame, edits) {
         if (frame != null) {
             delay(120)
-            value = withContext(Dispatchers.Default) { SmartAdjustEngine.analyze(frame,edits) }
+            value = withContext(Dispatchers.Default) { editorTrace("qy.histogram_update") { SmartAdjustEngine.analyze(frame,edits) } }
         } else value = null
     }.value
 }

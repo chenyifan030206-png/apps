@@ -199,7 +199,7 @@ private fun PanelHandle(wide: Boolean, collapsed: Boolean, onClick: () -> Unit, 
     val size = if (wide) Modifier.width(25.dp).fillMaxHeight() else Modifier.height(27.dp).fillMaxWidth()
     val mark = if (wide) Modifier.width(4.dp).height(30.dp) else Modifier.width(36.dp).height(4.dp)
     Box(size.background(panel).semantics { contentDescription = if (collapsed) "展开工具" else "收起或拖动工具" }
-        .draggable(rememberDraggableState(onDrag), if (wide) Orientation.Horizontal else Orientation.Vertical)
+        .draggable(rememberDraggableState { delta -> editorTrace("qy.panel_drag") { onDrag(delta) } }, if (wide) Orientation.Horizontal else Orientation.Vertical)
         .clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
         Box(mark.background(colors.outline, MaterialTheme.shapes.small))
     }

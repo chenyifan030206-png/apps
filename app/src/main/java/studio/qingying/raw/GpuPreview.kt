@@ -74,8 +74,10 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        this.width = width
-        this.height = height
+        editorTrace("qy.surface_configure") {
+            this.width = width
+            this.height = height
+        }
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -102,9 +104,11 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                     }
                 }
                 pixels.position(0)
-                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, if (alpha == null) GL.GL_RGB32F else GL.GL_RGBA32F,
-                    current.frame.width, current.frame.height, 0, if (alpha == null) GL.GL_RGB else GL.GL_RGBA,
-                    GL.GL_FLOAT, pixels)
+                editorTrace("qy.stage_upload") {
+                    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, if (alpha == null) GL.GL_RGB32F else GL.GL_RGBA32F,
+                        current.frame.width, current.frame.height, 0, if (alpha == null) GL.GL_RGB else GL.GL_RGBA,
+                        GL.GL_FLOAT, pixels)
+                }
                 uploaded = current.frame
             }
             val p = current.edits
@@ -126,7 +130,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
             GL.glUniform4f(locations[7], vw * current.zoom / width, vh * current.zoom / height,
                 (2f * (left + vw * .5f + current.panX) - width) / width,
                 (2f * (bottom + vh * .5f - current.panY) - height) / height)
-            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            editorTrace("qy.gpu_submit") { GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4) }
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }

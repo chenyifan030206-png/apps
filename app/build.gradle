@@ -23,6 +23,10 @@ android {
     externalNativeBuild {
         cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.22.1' }
     }
+    defaultConfig.manifestPlaceholders.qingyingProfileable = providers.gradleProperty('qingyingProfileable').isPresent()
+    if (providers.gradleProperty('qingyingProfileable').isPresent()) {
+        buildTypes.debug.debuggable = false
+    }
     buildFeatures { compose true }
     androidResources { noCompress += "tflite" }
     packaging { jniLibs { useLegacyPackaging false } }

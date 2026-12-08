@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/trace.h>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -13,6 +14,16 @@
 namespace {
 using namespace rawstudio;
 constexpr int proxy_edge = 1400;
+
+class NativeTrace {
+public:
+    explicit NativeTrace(const char* name) : enabled_(ATrace_isEnabled()) {
+        if (enabled_) ATrace_beginSection(name);
+    }
+    ~NativeTrace() { if (enabled_) ATrace_endSection(); }
+private:
+    bool enabled_;
+};
 
 class RawFrame {
 public:
@@ -311,6 +322,7 @@ Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jflo
         if (frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
             throw std::runtime_error("预览输入尺寸无效");
         Parameters edits{ev,warmth,tint,contrast,shadows,highlights,crop,copy_floats(env,pro)};
+        const NativeTrace trace("qy.stage_compute");
         const OutputImage<PreviewFrame> output(frame,edits,true);
         const auto& area=output.crop;
         const float scale=std::min(1.f,850.f/std::max(area.w,area.h));

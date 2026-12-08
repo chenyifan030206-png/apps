@@ -67,12 +67,13 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                 if (requested == null) return@collect
                 val signal = CancellationSignal()
                 active = requested to signal
+                editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
                 val start = TimeSource.Monotonic.markNow()
                 val bitmap = try {
                     coroutineScope {
                         val job = async(Dispatchers.Default) {
                             val input = if (requested.interactive) proxies.getOrPut(edge) { frame.reduced(edge) } else frame
-                            requested.edits.renderPreview(input, requested.overlay, signal)
+                            editorTrace("qy.render_start") { requested.edits.renderPreview(input, requested.overlay, signal) }
                         }
                         try {
                             job.await()
@@ -89,7 +90,7 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                     else if (elapsed < 14.milliseconds) edge = 352
                 }
                 // Keep motion visible while dragging and discard results for an outdated view.
-                if (latest.value?.accepts(requested) == true) value = bitmap else bitmap.recycle()
+                if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
             }
         }
     }

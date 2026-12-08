@@ -374,7 +374,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     staged=file
                     val start = System.nanoTime()
                     val photo = PhotoFile.identify(file, name)
-                    val frame = photo.preview()
+                    val frame = editorTrace("qy.stage_decode") { photo.preview() }
                     android.util.Log.i("RawStudio", "${photo.format} proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
                     Triple(name, photo, frame)
                 }
@@ -687,7 +687,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         if (gestureStart == null) gestureStart = edits
         dragPreview=true
         edits = value
-        scheduleAutosave()
+        editorTrace("qy.slider_update") { scheduleAutosave() }
     }
 
     private fun scheduleAutosave() {
@@ -708,7 +708,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         autosave?.cancel()
         autosave = null
         gestureStart?.let {
-            saveEdits(edits)
+            editorTrace("qy.history_commit") { saveEdits(edits) }
             if (it != edits) {
                 if (undoStack.size == 64) undoStack.removeFirst()
                 undoStack.addLast(it)
@@ -886,7 +886,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val uri = source?.toString() ?: return
         val project = uri to value
         if (savedProject == project) return
-        store.edit().putString("last", uri).putString(uri, value.json().toString()).apply()
+        editorTrace("qy.persist_edit") { store.edit().putString("last", uri).putString(uri, value.json().toString()).apply() }
         savedProject = project
     }
 
