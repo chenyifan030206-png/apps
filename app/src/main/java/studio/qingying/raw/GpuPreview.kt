@@ -3,6 +3,7 @@ package studio.qingying.raw
 import android.content.Context
 import android.opengl.GLES30 as GL
 import android.opengl.GLSurfaceView
+import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
@@ -71,7 +72,10 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
     private var developed = DevelopedLayer()
     private var original = DevelopedLayer()
     private val neutralEdits = Array(4) { Edits(crop = it) }
-    private var detailedDisplay = false
+    private var completionFence = 0L
+    private var completionStart = 0L
+    private var submittedRevision = 0L
+    private var outstandingRevision = 0L
 
     private class DevelopedLayer {
         var texture = 0
@@ -86,6 +90,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
         guarded {
             uploaded = null
             submittedEdits = null
+            completionFence = 0L
             program = editorTrace("qy.pipeline_create") { link(vertexSource, fragmentSource) }
             professional = GpuProfessional(program)
             val status = IntArray(1)
@@ -128,6 +133,17 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
         val current = state ?: return
         if (program == 0 || width == 0 || height == 0) return
         guarded {
+            if (completionFence != 0L) {
+                val result = GL.glClientWaitSync(completionFence, 0, 0L)
+                if (result != GL.GL_TIMEOUT_EXPIRED) {
+                    if (result == GL.GL_ALREADY_SIGNALED || result == GL.GL_CONDITION_SATISFIED) {
+                        editorCounter("qy.gpu_complete_revision", outstandingRevision)
+                        editorCounter("qy.gpu_complete_observed_ns", System.nanoTime() - completionStart)
+                    }
+                    GL.glDeleteSync(completionFence)
+                    completionFence = 0L
+                }
+            }
             GL.glActiveTexture(GL.GL_TEXTURE0)
             GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
             val upload = uploaded !== current.frame
@@ -161,8 +177,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             val ch = bounds[if (rotated) 2 else 3]
             // Budget for the full surface, independently of panel and pan.
             val screenFit = min(width.toFloat() / cw, height.toFloat() / ch)
-            detailedDisplay = current.zoom > if (detailedDisplay) 1.3f else 1.65f
-            val capacity = min(1f, screenFit * if (detailedDisplay) 2f else 1f)
+            val capacity = min(1f, screenFit)
             val targetWidth = ceil(cw * capacity).toInt().coerceIn(1, cw)
             val targetHeight = ceil(ch * capacity).toInt().coerceIn(1, ch)
             val neutral = neutralEdits[p.crop.coerceIn(0, neutralEdits.lastIndex)]
@@ -191,6 +206,15 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             }
             GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
             GL.glDisable(GL.GL_SCISSOR_TEST)
+            if (Trace.isEnabled()) {
+                val revision = ++submittedRevision
+                editorCounter("qy.gpu_submit_revision", revision)
+                if (completionFence == 0L) {
+                    completionStart = System.nanoTime()
+                    outstandingRevision = revision
+                    completionFence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+                }
+            }
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }
