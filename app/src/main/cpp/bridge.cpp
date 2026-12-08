@@ -129,8 +129,8 @@ T guarded(JNIEnv* env, Fn work) {
     }
 }
 template<class Frame>
-jobject make_proxy(JNIEnv* env, const Frame& frame, const char* camera = "", float iso = 0.f) {
-    const float step = std::max(1.f, std::max(frame.width, frame.height) / float(proxy_edge));
+jobject make_proxy(JNIEnv* env, const Frame& frame, int edge = proxy_edge, const char* camera = "", float iso = 0.f) {
+    const float step = std::max(1.f, std::max(frame.width, frame.height) / float(std::clamp(edge, 128, 2048)));
     const int width = std::max(1, int(std::lround(frame.width / step)));
     const int height = std::max(1, int(std::lround(frame.height / step)));
     std::vector<float> pixels(size_t(width) * height * 3);
@@ -219,31 +219,31 @@ Java_studio_qingying_raw_NativeRaw_isRaw(JNIEnv* env, jobject, jstring path) {
 }
 
 extern "C" JNIEXPORT jobject JNICALL
-Java_studio_qingying_raw_NativeRaw_decode(JNIEnv* env, jobject, jstring path) {
+Java_studio_qingying_raw_NativeRaw_decode(JNIEnv* env, jobject, jstring path, jint edge) {
     return guarded<jobject>(env, [&] {
         const Utf input(env, path);
         const RawFrame frame(input.get(), true);
         const auto& meta = frame.metadata();
         const std::string camera = std::string(meta.idata.make) + " " + meta.idata.model;
-        return make_proxy(env, frame, camera.c_str(), meta.other.iso_speed);
+        return make_proxy(env, frame, edge, camera.c_str(), meta.other.iso_speed);
     });
 }
 
 extern "C" JNIEXPORT jobject JNICALL
-Java_studio_qingying_raw_NativeRaw_rasterPreview(JNIEnv* env, jobject, jobject bitmap) {
-    return guarded<jobject>(env, [&] { return make_proxy(env, BitmapFrame(env, bitmap)); });
+Java_studio_qingying_raw_NativeRaw_rasterPreview(JNIEnv* env, jobject, jobject bitmap, jint edge) {
+    return guarded<jobject>(env, [&] { return make_proxy(env, BitmapFrame(env, bitmap), edge); });
 }
 
 extern "C" JNIEXPORT jobject JNICALL
-Java_studio_qingying_raw_NativeRaw_filePreview(JNIEnv* env, jobject, jstring path, jint kind) {
+Java_studio_qingying_raw_NativeRaw_filePreview(JNIEnv* env, jobject, jstring path, jint kind, jint edge) {
     return guarded<jobject>(env, [&] {
         const Utf input(env, path);
         switch (kind) {
-            case 2: return make_proxy(env, TiffFrame(input.get()));
-            case 3: return make_proxy(env, LegacyFrame(input.get()));
+            case 2: return make_proxy(env, TiffFrame(input.get()), edge);
+            case 3: return make_proxy(env, LegacyFrame(input.get()), edge);
             case 4:
-            case 5: return make_proxy(env, Jpeg2000Frame(input.get(), kind == 5));
-            case 6: return make_proxy(env, JpegXlFrame(input.get()));
+            case 5: return make_proxy(env, Jpeg2000Frame(input.get(), kind == 5), edge);
+            case 6: return make_proxy(env, JpegXlFrame(input.get()), edge);
             default: throw std::runtime_error("未知的照片格式");
         }
     });
@@ -312,7 +312,7 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
         jint width, jint height, jboolean scene_referred, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal, jint edge) {
     return guarded<jintArray>(env,[&]() -> jintArray {
         const auto is_cancelled = signal ? env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z") : nullptr;
         const auto cancelled = [&] { return is_cancelled && env->CallBooleanMethod(signal, is_cancelled); };
@@ -325,7 +325,7 @@ Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jflo
         const NativeTrace trace("qy.stage_compute");
         const OutputImage<PreviewFrame> output(frame,edits,true);
         const auto& area=output.crop;
-        const float scale=std::min(1.f,850.f/std::max(area.w,area.h));
+        const float scale=std::min(1.f,float(std::clamp(edge, 1, 2048))/std::max(area.w,area.h));
         const int w=std::max(1,int(std::lround(area.w*scale)));
         const int h=std::max(1,int(std::lround(area.h*scale)));
         std::vector<jint> pixels(size_t(w)*h+2);

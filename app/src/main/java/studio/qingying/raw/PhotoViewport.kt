@@ -39,10 +39,9 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.time.TimeSource
-import kotlin.time.Duration.Companion.milliseconds
 
 private val photoBackground = Color(0xFF101010)
+private const val compatiblePreviewEdge = 1024
 
 private data class PreviewRequest(val edits: Edits, val overlay: Int, val interactive: Boolean) {
     fun accepts(other: PreviewRequest): Boolean = this == other ||
@@ -56,8 +55,7 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     return produceState<Bitmap?>(null, frame, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val proxies = mutableMapOf<Int, Proxy>()
-            var edge = 352
+            val edge = minOf(compatiblePreviewEdge, maxOf(frame.width, frame.height))
             var active: Pair<PreviewRequest, CancellationSignal>? = null
             snapshotFlow { latest.value }.onEach { next ->
                 active?.let { (running, signal) ->
@@ -68,12 +66,12 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                 val signal = CancellationSignal()
                 active = requested to signal
                 editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
-                val start = TimeSource.Monotonic.markNow()
                 val bitmap = try {
                     coroutineScope {
                         val job = async(Dispatchers.Default) {
-                            val input = if (requested.interactive) proxies.getOrPut(edge) { frame.reduced(edge) } else frame
-                            editorTrace("qy.render_start") { requested.edits.renderPreview(input, requested.overlay, signal) }
+                            editorCounter("qy.preview_source_width", frame.width.toLong())
+                            editorCounter("qy.preview_source_height", frame.height.toLong())
+                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, requested.overlay, signal, edge) }
                         }
                         try {
                             job.await()
@@ -84,11 +82,6 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                 } finally {
                     active = null
                 } ?: return@collect
-                val elapsed = start.elapsedNow()
-                if (requested.interactive) {
-                    if (elapsed > 40.milliseconds) edge = 256
-                    else if (elapsed < 14.milliseconds) edge = 352
-                }
                 // Keep motion visible while dragging and discard results for an outdated view.
                 if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
             }
@@ -110,11 +103,15 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
     var pan by remember(frame, edits.crop, edits.geometry) { mutableStateOf(Offset.Zero) }
     val before = original || holding
     val overlay = edits.masks.indexOfFirst { it.id == model.overlayMask }
-    val professional = edits.pro != Pros() || edits.geometry != Geometry() || edits.masks.isNotEmpty()
-    val displayOnGpu = !fallback && !professional
+    val displayOnGpu = !fallback && edits.canUseGpuPreview()
+    var lastGpuEdits by remember(frame) { mutableStateOf(Edits(crop = edits.crop)) }
+    SideEffect { if (displayOnGpu) lastGpuEdits = edits }
     val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, overlay, model.dragPreview))
-    val neutral by produceState<Bitmap?>(null, frame) {
-        value = withContext(Dispatchers.Default) { Edits().professionalPreview(frame) }
+    val neutral by produceState<Bitmap?>(null, frame, displayOnGpu, edits.crop, edits.geometry) {
+        if (displayOnGpu) value = null
+        else value = withContext(Dispatchers.Default) {
+            Edits(crop = edits.crop, geometry = edits.geometry).renderPreview(frame, -1, null, compatiblePreviewEdge)
+        }
     }
     val tool = model.photoTool.takeUnless { original || model.busy }
     val canNavigate by rememberUpdatedState(!model.busy && !original)
@@ -123,11 +120,12 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
         if (edits.geometry.turns % 2 == 1) crop[3] to crop[2] else crop[2] to crop[3]
     }
     Box(modifier.background(photoBackground).clipToBounds()) {
-        if (displayOnGpu) {
+        if (!fallback) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
                 GpuPreview(it) { fallback = true }.also { view -> surface = view }
-            }, update = { it.submit(frame, edits, zoom, pan.x, pan.y) }, modifier = Modifier.fillMaxSize())
+            }, update = { it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop)
+                else if (displayOnGpu) edits else lastGpuEdits, zoom, pan.x, pan.y) }, modifier = Modifier.fillMaxSize())
             DisposableEffect(surface, lifecycle) {
                 val view = surface
                 val observer = LifecycleEventObserver { _, event ->
@@ -138,13 +136,13 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 onDispose { lifecycle.removeObserver(observer); view?.onPause() }
             }
         }
-        if (!displayOnGpu || before) Box(Modifier.fillMaxSize().graphicsLayer {
+        if (!displayOnGpu) Box(Modifier.fillMaxSize().graphicsLayer {
             scaleX = zoom
             scaleY = zoom
             translationX = pan.x
             translationY = pan.y
         }) {
-            if (!displayOnGpu) (bitmap ?: neutral)?.let {
+            bitmap?.let {
                 Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             }
             if (before) neutral?.let {
@@ -256,6 +254,10 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 }
             }
         })
+        if (!displayOnGpu && !before && tool == null) {
+            Text("兼容预览", Modifier.align(Alignment.TopEnd).padding(7.dp),
+                color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall)
+        }
         if (zoom > 1f && !before && tool == null) {
             Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp), shape = MaterialTheme.shapes.small) {
                 TextButton(onClick = { zoom = 1f; pan = Offset.Zero }) { Text("适合屏幕") }

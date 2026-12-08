@@ -27,3 +27,9 @@
 - 基线 `EditorModel.kt:885` 在主线程序列化编辑状态并调用 SharedPreferences。基线样本的该调用 P95 明显低于专业渲染。换为提交后异步保存可避免大型蒙版或 LUT 增加主线程负担。
 
 FrameTimeline 采集配置随原始轨迹保存。当前可比数据是应用帧和原生计算的耗时，图像 revision 到 SurfaceFlinger 实际呈现的关联尚待验证。[Perfetto FrameTimeline](https://perfetto.dev/docs/data-sources/frametimeline)
+
+## 渲染阶段差异与已测边界
+
+初轮 V2.1 渲染试验沿用图库中已有复杂编辑，JPEG 和 ARW 均触发 CPU 兼容路径。放大整张 CPU 输出的试验中，原生 P95 分别为 1058 ms 和 965 ms，因此兼容模式单独固定为 1024 像素上限。其空间分辨率在手势期间保持固定。常用白位、黑位、影调分区、压缩、饱和度及自然饱和度使用与现有原生算法对应的 GLES 实现。清空试验 ARW 的复杂处理，再应用智能自然，实际看到 1.32 EV，记录到 SwiftShader GLES，兼容路径提示消失。
+
+同一试验中的相邻面板窗口产生 21 次 JPEG Surface 尺寸回调和 19 次 ARW Surface 尺寸回调。该组追踪作为界面阶段前对照。文件位于 `artifacts/v2.1/render`。本轮的 FrameTimeline SQL 查询未返回可归属到清影的实际帧行。

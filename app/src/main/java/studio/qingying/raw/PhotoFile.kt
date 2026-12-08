@@ -17,10 +17,10 @@ internal enum class ExportFormat(val title: String, val mimeType: String, val ex
 internal enum class ExportSpace(val title:String) { SRGB("sRGB"), P3("Display P3"), Adobe("Adobe RGB") }
 
 internal class PhotoFile private constructor(val file: File, private val kind: Int, val format: String) {
-    fun preview(): Proxy = when (kind) {
-        RAW -> NativeRaw.decode(file.absolutePath)
-        ANDROID -> withBitmap(PROXY_EDGE) { NativeRaw.rasterPreview(it) }
-        else -> NativeRaw.filePreview(file.absolutePath, kind)
+    fun preview(edge: Int = PROXY_EDGE): Proxy = when (kind) {
+        RAW -> NativeRaw.decode(file.absolutePath, edge)
+        ANDROID -> withBitmap(edge) { NativeRaw.rasterPreview(it, edge) }
+        else -> NativeRaw.filePreview(file.absolutePath, kind, edge)
     }
 
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int, space: ExportSpace = ExportSpace.SRGB): IntArray {

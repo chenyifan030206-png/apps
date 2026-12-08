@@ -16,6 +16,14 @@ internal fun cropSize(w: Int, h: Int, mode: Int): Pair<Int, Int> {
         min(h, (w / ratio).roundToInt().coerceAtLeast(1))
 }
 
+private val gpuControls = setOf(Control.Whites, Control.Blacks, Control.Compression,
+    Control.ToneShadows, Control.ToneDarks, Control.ToneLights, Control.ToneHighlights,
+    Control.Saturation, Control.Vibrance).mapTo(HashSet()) { it.name }
+
+internal fun Edits.canUseGpuPreview(): Boolean =
+    geometry == Geometry() && masks.isEmpty() && pro.lut == null && pro.curves.isEmpty() &&
+        pro.hsl.isEmpty() && pro.wheels.isEmpty() && pro.mono.isEmpty() && pro.values.keys.all(gpuControls::contains)
+
 internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(context) {
     private val renderer = PreviewRenderer { post { failed() } }
 
@@ -44,7 +52,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
     private var texture = 0
     private var width = 0
     private var height = 0
-    private var locations = IntArray(8)
+    private var locations = IntArray(11)
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         guarded {
@@ -60,14 +68,17 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
             val status = IntArray(1)
             GL.glGetProgramiv(program, GL.GL_LINK_STATUS, status, 0)
             check(status[0] == GL.GL_TRUE) { GL.glGetProgramInfoLog(program) }
-            locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement").map {
+            locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement",
+                "levels", "zones", "colorAmount").map {
                 GL.glGetUniformLocation(program, it)
             }.toIntArray()
             GL.glGenTextures(1, status, 0)
             texture = status[0]
             GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+            val linear = GL.glGetString(GL.GL_EXTENSIONS).orEmpty().split(' ').contains("GL_OES_texture_float_linear")
+            val filtering = if (linear) GL.GL_LINEAR else GL.GL_NEAREST
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, filtering)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, filtering)
             GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
             GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
         }
@@ -110,11 +121,18 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                         GL.GL_FLOAT, pixels)
                 }
                 uploaded = current.frame
+                editorCounter("qy.source_texture_width", current.frame.width.toLong())
+                editorCounter("qy.source_texture_height", current.frame.height.toLong())
             }
             val p = current.edits
             val matrix = NativeRaw.matrix(p.ev, p.warmth, p.tint)
             for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
             GL.glUniform3f(locations[3], p.contrast, p.shadows, p.highlights)
+            val pro = p.pro
+            GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
+            GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
+                pro[Control.ToneLights], pro[Control.ToneHighlights])
+            GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
             val (cw, ch) = cropSize(current.frame.width, current.frame.height, p.crop)
             GL.glUniform4f(locations[4], ((current.frame.width - cw) / 2).toFloat() / current.frame.width,
                 ((current.frame.height - ch) / 2).toFloat() / current.frame.height,
@@ -172,35 +190,91 @@ private const val fragmentSource = """#version 300 es
 precision highp float;
 uniform highp sampler2D image;
 uniform bool sceneReferred;
-uniform vec3 row0, row1, row2, tone;
-uniform vec4 crop;
+uniform vec3 row0, row1, row2, tone, levels;
+uniform vec4 crop, zones;
+uniform vec2 colorAmount;
 in vec2 uv;
 out vec4 color;
+const vec3 LUMA = vec3(.212639,.715169,.072192);
+
+vec3 fixedGamut(vec3 rgb, float y) {
+    float lo = min(rgb.r, min(rgb.g, rgb.b));
+    float hi = max(rgb.r, max(rgb.g, rgb.b));
+    float gain = 1.0;
+    if (lo < 0.0) gain = min(gain, y / (y - lo));
+    if (hi > 1.0) gain = min(gain, (1.0 - y) / (hi - y));
+    return clamp(vec3(y) + (rgb - y) * gain, 0.0, 1.0);
+}
+vec3 gamut(vec3 rgb) { return fixedGamut(rgb, clamp(dot(rgb, LUMA), 0.0, 1.0)); }
+
+vec3 gradeLevels(vec3 rgb) {
+    float y = clamp(dot(rgb, LUMA), 0.0, 1.0);
+    vec4 weights = vec4(1.0-smoothstep(.03,.29,y),
+        smoothstep(.05,.2,y)*(1.0-smoothstep(.27,.53,y)),
+        smoothstep(.28,.51,y)*(1.0-smoothstep(.63,.88,y)),
+        smoothstep(.62,.96,y));
+    float mapped = clamp(y + .24*levels.x*smoothstep(.55,.98,y)
+        + .10*levels.y*(1.0-smoothstep(.015,.22,y))
+        + .34*dot(zones,weights)*y*(1.0-y) + .58*levels.z*(.42-y)*y*(1.0-y), 0.0,1.0);
+    return y > .000001 ? rgb * (mapped/y) : vec3(mapped);
+}
+
+vec3 toLab(vec3 rgb) {
+    vec3 lms = vec3(dot(rgb, vec3(.41222147,.53633254,.05144599)),
+        dot(rgb, vec3(.21190350,.68069955,.10739696)),
+        dot(rgb, vec3(.08830246,.28171884,.62997870)));
+    lms = pow(max(vec3(0.0),lms),vec3(1.0/3.0));
+    return vec3(dot(lms,vec3(.21045426,.79361779,-.00407205)),
+        dot(lms,vec3(1.97799850,-2.42859221,.45059371)),
+        dot(lms,vec3(.02590404,.78277177,-.80867577)));
+}
+
+vec3 fromLab(vec3 lab) {
+    vec3 lms = vec3(dot(lab,vec3(1.0,.39633778,.21580376)),
+        dot(lab,vec3(1.0,-.10556135,-.06385417)),
+        dot(lab,vec3(1.0,-.08948418,-1.29148555)));
+    lms = lms*lms*lms;
+    return vec3(dot(lms, vec3(4.07674166,-3.30771159,.23096993)),
+        dot(lms, vec3(-1.26843800,2.60975740,-.34131940)),
+        dot(lms, vec3(-.00419609,-.70341861,1.70761470)));
+}
+
+vec3 gradeColor(vec3 rgb) {
+    vec3 lab = toLab(gamut(rgb));
+    float chroma = length(lab.yz);
+    if (chroma > 0.0) {
+        float angle = atan(lab.z, lab.y);
+        float deg = degrees(angle) + (angle < 0.0 ? 360.0 : 0.0);
+        float skin = smoothstep(.018,.11,chroma)*(1.0-smoothstep(18.0,44.0,abs(deg-51.0)));
+        float gain = max(0.0,1.0 + colorAmount.x +
+            colorAmount.y*(1.0-smoothstep(.035,.26,chroma))*(1.0-.65*skin));
+        lab.yz = chroma * gain * vec2(cos(angle),sin(angle));
+    }
+    lab.x = clamp(lab.x,0.0,1.0);
+    return gamut(fromLab(lab));
+}
+
 void main() {
     vec4 source = texture(image, crop.xy + uv * crop.zw);
     vec3 raw = source.rgb;
     vec3 rgb = vec3(dot(row0, raw), dot(row1, raw), dot(row2, raw));
-    float y = dot(rgb, vec3(0.212639, 0.715169, 0.072192));
-    if (y <= 1e-7) {
-        float matte = 1.0 - source.a;
-        float encoded = matte <= 0.0031308 ? 12.92 * matte : 1.055 * pow(matte, 1.0 / 2.4) - 0.055;
-        color = vec4(vec3(encoded), 1.0);
-        return;
+    float y = dot(rgb, LUMA);
+    vec3 linear = vec3(0.0);
+    if (y > 1e-7) {
+        float low = 1.0 / (1.0 + 8.0 * y);
+        float high = y / (y + 0.45);
+        float adjusted = y * exp2(tone.y * low + tone.z * high);
+        float shaped = 0.18 * pow(adjusted / 0.18, exp2(0.55 * tone.x));
+        float d = shaped - 0.65;
+        float mapped = !sceneReferred ? min(shaped, 1.0)
+            : d <= 0.0 ? shaped : 0.65 + 0.35 * d / (0.35 + d);
+        linear = fixedGamut(rgb * (mapped / y), mapped);
     }
-    float low = 1.0 / (1.0 + 8.0 * y);
-    float high = y / (y + 0.45);
-    float adjusted = y * exp2(tone.y * low + tone.z * high);
-    float shaped = 0.18 * pow(adjusted / 0.18, exp2(0.55 * tone.x));
-    float d = shaped - 0.65;
-    float mapped = !sceneReferred ? min(shaped, 1.0)
-        : d <= 0.0 ? shaped : 0.65 + 0.35 * d / (0.35 + d);
-    rgb *= mapped / y;
-    float minimum = min(rgb.r, min(rgb.g, rgb.b));
-    float maximum = max(rgb.r, max(rgb.g, rgb.b));
-    float chroma = 1.0;
-    if (minimum < 0.0) chroma = min(chroma, mapped / (mapped - minimum));
-    if (maximum > 1.0) chroma = min(chroma, (1.0 - mapped) / (maximum - mapped));
-    vec3 linear = clamp(vec3(mapped) + (rgb - vec3(mapped)) * chroma, 0.0, 1.0);
+    bool adjustLevels = any(notEqual(levels, vec3(0.0))) || any(notEqual(zones, vec4(0.0)));
+    bool adjustColor = any(notEqual(colorAmount, vec2(0.0)));
+    if (adjustLevels) linear = gradeLevels(linear);
+    if (adjustColor) linear = gradeColor(linear);
+    if (adjustLevels || adjustColor) linear = gamut(linear);
     linear = mix(vec3(1.0), linear, source.a);
     vec3 encoded = mix(1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055, 12.92 * linear,
         lessThanEqual(linear, vec3(0.0031308)));
