@@ -75,6 +75,7 @@ internal class NativeTileProvider private constructor(
     val width: Int,
     val height: Int
 ) {
+    val usesRegionDecoder: Boolean get() = cacheFile == null
     private val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
 
     fun render(area: TileArea, edits: Edits, signal: CancellationSignal): Bitmap {
@@ -112,7 +113,7 @@ internal class NativeTileProvider private constructor(
         fun open(photo: PhotoFile, cacheDirectory: File, fingerprint: String, orientation: Int,
                  edits: Edits, signal: CancellationSignal): NativeTileProvider {
             if (photo.format == "JPEG" && orientation <= ExifInterface.ORIENTATION_NORMAL &&
-                edits.crop == 0 && edits.canUseGpuPreview()) {
+                edits.crop == 0 && edits.geometry == Geometry() && edits.canUseGpuPreview()) {
                 val meta = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(photo.file.absolutePath, meta)
                 if (meta.outWidth > 0 && meta.outHeight > 0 && meta.outColorSpace?.isSrgb == true)

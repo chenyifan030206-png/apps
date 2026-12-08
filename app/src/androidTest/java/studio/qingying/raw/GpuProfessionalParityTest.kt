@@ -33,7 +33,8 @@ class GpuProfessionalParityTest {
             val pro = Pros(curves = mapOf(0 to listOf(CurvePoint(0f,0f), CurvePoint(.5f,.38f), CurvePoint(1f,1f))),
                 hsl = mapOf(1 to .45f, 5 to -.2f, 21 to .3f),
                 wheels = mapOf(0 to 32f, 1 to .35f, 4 to .12f), lut = cube, lutAmount = .6f)
-            for (edits in listOf(Edits(), Edits(ev = .2f, pro = pro), Edits(pro = pro.set(Control.Mono, 1f)))) {
+            for (edits in listOf(Edits(), Edits(ev = .2f, pro = pro), Edits(pro = pro.set(Control.Mono, 1f)),
+                Edits(ev = .15f, pro = pro, geometry = Geometry(turns = 1, flipY = true, angle = 8f, perspectiveX = .15f)))) {
                 val renderer = PreviewRenderer { fail("GLES renderer failed") }
                 renderer.state = PreviewState(frame, edits, 1f, 0f, 0f, CanvasRegion.full(n,n))
                 renderer.onSurfaceCreated(null, null)

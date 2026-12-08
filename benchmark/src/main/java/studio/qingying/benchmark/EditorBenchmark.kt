@@ -22,7 +22,7 @@ private fun UiDevice.tapText(text: String) {
 private fun UiDevice.openPhoto() {
     val fixture = InstrumentationRegistry.getArguments().getString("qingyingPhoto")
         ?: error("Pass the display name of the imported benchmark photo via qingyingPhoto")
-    tapText(fixture)
+    checkNotNull(wait(Until.findObject(By.desc(fixture)), timeout)) { "Missing imported thumbnail: $fixture" }.click()
     tapText("编辑")
     tapText("光线")
 }

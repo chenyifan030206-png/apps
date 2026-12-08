@@ -62,7 +62,7 @@ internal fun DetailTiles(
     val context = LocalContext.current
     var retry by remember(photo) { mutableIntStateOf(0) }
     val mayPrepare = navigation.actualPixels || navigation.zoom >= 2.25f
-    val useRegionDecoder = edits.canUseGpuPreview() && edits.crop == 0
+    val useRegionDecoder = edits.canUseGpuPreview() && edits.crop == 0 && edits.geometry == Geometry()
     val session by produceState<Result<SourceSession>?>(null, photo, mayPrepare, useRegionDecoder, retry) {
         value = null
         if (mayPrepare) {
@@ -87,7 +87,6 @@ internal fun DetailTiles(
     LaunchedEffect(navigation.actualPixels, fit) {
         if (navigation.actualPixels && fit != null && fit > 0f) {
             navigation.zoom = 1f / fit
-            navigation.pan = androidx.compose.ui.geometry.Offset.Zero
         }
     }
     val store = remember(source) {
@@ -130,12 +129,15 @@ internal fun DetailTiles(
             }
         }
         if (allowInteraction) Row(
-            Modifier.align(androidx.compose.ui.Alignment.BottomStart).padding(8.dp),
+            Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Surface(shape = MaterialTheme.shapes.small) {
                 TextButton(onClick = {
-                    if (navigation.actualPixels) navigation.fit() else navigation.actualPixels = true
+                    if (navigation.actualPixels) navigation.fit() else {
+                        navigation.pan = androidx.compose.ui.geometry.Offset.Zero
+                        navigation.actualPixels = true
+                    }
                 }) { Text(if (navigation.actualPixels) "适合屏幕" else "100%") }
             }
             if (mayPrepare) Surface(shape = MaterialTheme.shapes.small) {

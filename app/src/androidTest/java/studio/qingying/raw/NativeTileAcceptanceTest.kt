@@ -28,6 +28,7 @@ class NativeTileAcceptanceTest {
         val photo = PhotoFile.identify(file, file.name)
         val signal = CancellationSignal()
         val session = SourceSession.open(photo, context.cacheDir, edits, signal)
+        assertEquals(file.extension.equals("jpg", ignoreCase = true), session.provider.usesRegionDecoder)
         val temporary = File.createTempFile("roi-", ".png", context.cacheDir)
         try {
             val size = photo.export(temporary, edits, ExportFormat.PNG, 100)
@@ -44,6 +45,13 @@ class NativeTileAcceptanceTest {
             try {
                 val reference = checkNotNull(reader.decodeRegion(Rect(x, y, x + range.width, y + range.height), null))
                 try {
+                    if (InstrumentationRegistry.getArguments().getString("qingyingRoiEvidence") == "true") {
+                        val evidence = File(context.filesDir, "v22-roi").apply { mkdirs() }
+                        for ((kind, bitmap) in listOf("tile" to tile, "full-export-crop" to reference))
+                            File(evidence, "${file.name}-$kind.png").outputStream().use {
+                                bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                            }
+                    }
                     val actual = channels(tile)
                     val original = channels(reference)
                     val differences = IntArray(actual.size) { abs(actual[it] - original[it]) }.apply { sort() }

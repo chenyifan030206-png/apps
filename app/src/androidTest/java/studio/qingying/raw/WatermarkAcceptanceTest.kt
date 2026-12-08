@@ -143,4 +143,30 @@ class WatermarkAcceptanceTest {
             layer.stamp.recycle()
         }
     }
+
+    @Test fun fullSizeJpegExportsEveryWatermarkTemplate() {
+        val fixture = InstrumentationRegistry.getArguments().getString("qingyingFullJpeg")
+        org.junit.Assume.assumeTrue("A full-size JPEG fixture is required", fixture != null)
+        val original = File(context.filesDir, checkNotNull(fixture))
+        assertTrue(original.isFile)
+        val before = MessageDigest.getInstance("SHA-256").digest(original.readBytes())
+        val photo = PhotoFile.identify(original, original.name)
+        val output = File.createTempFile("watermark-full", ".jpg", context.cacheDir)
+        try {
+            val base = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(original.absolutePath, base)
+            assertTrue(base.outWidth >= 6000 && base.outHeight >= 4000)
+            for (template in WatermarkTemplate.entries) {
+                val size = photo.export(output, Edits(), ExportFormat.JPEG, 91, watermark =
+                    WatermarkSpec(enabled = true, template = template, signature = "清影 V2.2"))
+                val encoded = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(output.absolutePath, encoded)
+                assertArrayEquals(size, intArrayOf(encoded.outWidth, encoded.outHeight))
+                assertTrue(encoded.outWidth >= base.outWidth && encoded.outHeight >= base.outHeight)
+                if (!template.overlay) assertTrue(encoded.outHeight > base.outHeight)
+                android.util.Log.i("RawStudioTest", "full ${template.name}: ${size.contentToString()}")
+            }
+            assertArrayEquals(before, MessageDigest.getInstance("SHA-256").digest(original.readBytes()))
+        } finally { output.delete() }
+    }
 }

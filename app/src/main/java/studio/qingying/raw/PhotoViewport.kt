@@ -166,7 +166,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             }, update = {
                 val window = currentRegion(surfaceSize)
                 editorTrace("qy.viewport_update") {
-                    it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop)
+                    it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop, geometry = edits.geometry)
                     else if (displayOnGpu) edits else lastGpuEdits, navigation.zoom, navigation.pan.x, navigation.pan.y, window)
                 }
             }, modifier = Modifier.fillMaxSize())
