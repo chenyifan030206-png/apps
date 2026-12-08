@@ -68,6 +68,10 @@ android {
         }
         benchmark {
             initWith release
+            if (providers.gradleProperty('qingyingGenerateProfile').isPresent()) {
+                minifyEnabled false
+                shrinkResources false
+            }
             applicationIdSuffix '.benchmark'
             matchingFallbacks = ['release']
             signingConfig signingConfigs.benchmark

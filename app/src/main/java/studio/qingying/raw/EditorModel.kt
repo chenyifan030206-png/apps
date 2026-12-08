@@ -110,6 +110,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private var input: PhotoFile? = null
     private var source: Uri? = null
     private var editorSequence: List<String> = emptyList()
+    private var pendingPhoto: Uri? = null
+    private var openGeneration = 0L
+    private var openJob: kotlinx.coroutines.Job? = null
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
     private val thumbnailRevisions = androidx.compose.runtime.mutableStateMapOf<String, Long>()
@@ -339,16 +342,24 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     fun rate(uri: String, stars: Int) = changeCatalog { it.rate(uri, stars) }
 
     fun showLibrary() {
+        if (pendingPhoto != null) {
+            openGeneration++
+            openJob?.cancel()
+            pendingPhoto = null
+            busy = false
+        }
         finishEdit()
         preview(null)
         photoTool = null
-        overlayMask = null
+        clearMaskInteraction()
         if (!busy) status = ""
         inLibrary = true
     }
 
+    val canNavigatePhotos: Boolean get() = !busy || pendingPhoto != null
+
     fun openNeighbor(step: Int) {
-        val current = source?.toString() ?: return
+        val current = (pendingPhoto ?: source)?.toString() ?: return
         val index = editorSequence.indexOf(current)
         if (index >= 0) editorSequence.getOrNull(index + step)?.let { open(Uri.parse(it), restore = true) }
     }
@@ -455,9 +466,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(uri: Uri, restore: Boolean = false) {
-        if (busy) return
+        if (busy && pendingPhoto == null) return
+        val request = ++openGeneration
+        openJob?.cancel()
+        pendingPhoto = null
         val sequence = if (inLibrary) visiblePhotos.map(LibraryPhoto::uri) else editorSequence
         if (uri == source && proxy != null) {
+            busy = false
             status = ""
             if (uri.toString() in sequence) editorSequence = sequence
             inLibrary = false
@@ -466,7 +481,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         finishEdit()
         busy = true
         status = "正在读取照片…"
-        viewModelScope.launch {
+        pendingPhoto = uri
+        openJob = viewModelScope.launch {
             var staged: File? = null
             try {
                 if (!restore) {
@@ -485,6 +501,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     android.util.Log.i("RawStudio", "${photo.format} proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
                     Triple(name, photo, frame)
                 }
+                if (openGeneration != request) return@launch
                 input?.file?.delete()
                 source = uri
                 editorSequence = if (uri.toString() in sequence) sequence else listOf(uri.toString())
@@ -519,10 +536,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                status = "无法打开照片 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+                if (openGeneration == request) status = "无法打开照片 · ${error.localizedMessage ?: error.javaClass.simpleName}"
             } finally {
                 staged?.delete()
-                busy = false
+                if (openGeneration == request) {
+                    pendingPhoto = null
+                    busy = false
+                }
             }
         }
     }
