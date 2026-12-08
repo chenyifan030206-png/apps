@@ -69,6 +69,8 @@ private fun Studio(model: EditorModel) {
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
     var showExport by rememberSaveable { mutableStateOf(false) }
+    var showWatermark by rememberSaveable { mutableStateOf(false) }
+    var watermarkFromExport by rememberSaveable { mutableStateOf(false) }
     var rating by rememberSaveable { mutableStateOf(false) }
     var albums by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable { mutableStateOf(false) }
@@ -135,6 +137,11 @@ private fun Studio(model: EditorModel) {
                         if (photo != null) DropdownMenuItem(text = { Text("照片信息与评分") }, onClick = {
                             more = false; rating = true
                         })
+                        DropdownMenuItem(text = { Text("水印预览") }, onClick = {
+                            more = false
+                            watermarkFromExport = false
+                            showWatermark = true
+                        })
                         DropdownMenuItem(text = { Text("自动选项") }, onClick = { more = false; select(0) })
                         DropdownMenuItem(text = { Text("修复") }, onClick = { more = false; select(9) })
                         DropdownMenuItem(text = { Text("风格") }, onClick = { more = false; select(10) })
@@ -162,12 +169,21 @@ private fun Studio(model: EditorModel) {
     })
     if (inEditor && albums && photo != null) AlbumMembershipDialog(model, setOf(photo.uri)) { albums = false }
 
+    if (inEditor && showWatermark) WatermarkWorkspace(model, frame, watermarkFromExport) {
+        showWatermark = false
+        if (watermarkFromExport && !model.busy) showExport = true
+    }
+
     if (showExport) AlertDialog(
         onDismissRequest = { showExport = false },
         title = { Text("导出照片") },
         text = {
             Column {
-                Text(if (model.edits.crop == 0 && model.edits.geometry == Geometry()) "原始像素尺寸" else "按当前裁剪导出")
+                Text(when {
+                    model.watermark.enabled && !model.watermark.template.overlay -> "输出尺寸包含水印边框与信息栏"
+                    model.edits.crop != 0 || model.edits.geometry != Geometry() -> "按当前裁剪导出"
+                    else -> "原始像素尺寸"
+                })
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (format in ExportFormat.entries) {
                         FilterChip(model.exportFormat == format, { model.exportFormat = format },
@@ -178,6 +194,14 @@ private fun Studio(model: EditorModel) {
                     for (space in ExportSpace.entries) FilterChip(model.exportSpace == space,
                         { model.exportSpace = space }, label = { Text(space.title) })
                 }
+                TextButton(onClick = {
+                    showExport = false
+                    watermarkFromExport = true
+                    showWatermark = true
+                }) { Text(if (model.watermark.enabled) model.watermark.template.title else "添加水印") }
+                if (model.watermark.enabled) TextButton(onClick = {
+                    model.applyWatermark(model.watermark.copy(enabled = false))
+                }) { Text("关闭水印") }
                 if (model.exportFormat == ExportFormat.JPEG) {
                     Text("质量 ${model.quality}%")
                     Slider(model.quality.toFloat(), { model.quality = it.toInt() }, valueRange = 60f..100f)

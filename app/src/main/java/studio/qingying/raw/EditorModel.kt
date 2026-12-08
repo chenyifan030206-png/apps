@@ -5,6 +5,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.provider.DocumentsContract
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.CancellationSignal
@@ -19,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONArray
@@ -81,7 +84,7 @@ internal object NativeRaw {
     external fun filePreview(path: String, kind: Int, edge: Int = 1400): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
                                     highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int): IntArray?
@@ -102,6 +105,42 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
     private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
+    private val watermarkOverrides = mutableMapOf<String, Pair<String, String>>()
+    var watermark by mutableStateOf(WatermarkSpec.read(store.getString("watermark-preset", null)))
+        private set
+
+    fun applyWatermark(value: WatermarkSpec) {
+        watermark = value
+        source?.let { watermarkOverrides[it.toString()] = value.cameraOverride to value.settingsOverride }
+        store.edit().putString("watermark-preset", value.encode()).apply()
+    }
+
+    suspend fun watermarkMetadata(): ShotMetadata {
+        val file = input
+        return withContext(Dispatchers.IO) { file?.metadata ?: ShotMetadata() }
+    }
+
+    suspend fun importWatermarkLogo(uri: Uri): String = withContext(Dispatchers.IO) {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
+            require(info.mimeType == "image/png") { "请选择透明 PNG" }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val scale = minOf(1f, 1024f / maxOf(info.size.width, info.size.height))
+            if (scale < 1f) decoder.setTargetSize(
+                (info.size.width * scale).toInt().coerceAtLeast(1),
+                (info.size.height * scale).toInt().coerceAtLeast(1))
+        }
+        val target = File(getApplication<Application>().filesDir, "watermark-logo-${UUID.randomUUID()}.png")
+        try {
+            target.outputStream().use { if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) throw IOException("图形不可保存") }
+            target.absolutePath
+        } catch (error: Exception) {
+            target.delete()
+            throw error
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     var catalog by mutableStateOf(runCatching {
         PhotoCatalog.decode(store.getString("library-v1", "").orEmpty())
     }.getOrDefault(PhotoCatalog()))
@@ -402,6 +441,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 staged = null
                 title = loaded.first
                 edits = editSaver.get(uri.toString()) ?: Edits()
+                val overrides = watermarkOverrides[uri.toString()]
+                watermark = watermark.copy(enabled = false, cameraOverride = overrides?.first.orEmpty(),
+                    settingsOverride = overrides?.second.orEmpty())
                 versions = readVersions(uri)
                 selectedMask = null
                 overlayMask = null
@@ -755,6 +797,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val p = edits
         val exportQuality = quality
         val space = exportSpace
+        val mark = watermark
+        val editorProxy = proxy
         busy = true
         status = "正在渲染并导出照片…"
         viewModelScope.launch {
@@ -763,7 +807,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     val temp = File.createTempFile("rawstudio-", ".${format.extension}", cache)
                     try {
                         val start = System.nanoTime()
-                        val size = file.export(temp, p, format, exportQuality, space)
+                        val logo = if (mark.enabled) readLogo(mark.logo) else null
+                        val size = try { file.export(temp, p, format, exportQuality, space, mark, logo, editorProxy) }
+                        finally { logo?.recycle() }
                         val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
                         stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
                         android.util.Log.i("RawStudio", "${format.title} ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
@@ -780,6 +826,66 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 busy = false
             }
+        }
+    }
+
+    fun exportWatermarkedBatch(selection: List<String>, directory: Uri) {
+        if (busy || selection.isEmpty()) return
+        finishEdit()
+        val mark = watermark.copy(enabled = true)
+        val overrides = watermarkOverrides.toMap()
+        val format = exportFormat
+        val compression = quality
+        val space = exportSpace
+        busy = true
+        status = "正在批量导出 ${selection.size} 张照片…"
+        viewModelScope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val parent = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory))
+                    val logo = readLogo(mark.logo)
+                    try {
+                        var saved = 0
+                        for (id in selection) {
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                            try {
+                                val (name, original) = stagePhoto(Uri.parse(id))
+                                try {
+                                    val file = PhotoFile.identify(original, name)
+                                    val edits = editSaver.get(id) ?: Edits()
+                                    val values = overrides[id]
+                                    val spec = mark.copy(cameraOverride = values?.first.orEmpty(), settingsOverride = values?.second.orEmpty())
+                                    val temp = File.createTempFile("watermark-", ".${format.extension}", cache)
+                                    try {
+                                        file.export(temp, edits, format, compression, space, spec, logo)
+                                        val label = name.substringBeforeLast('.') + "-清影." + format.extension
+                                        val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
+                                            ?: throw IOException("无法创建目标照片")
+                                        try {
+                                            val stream = resolver.openOutputStream(output, "w") ?: throw IOException("目标不可写")
+                                            stream.use { sink -> temp.inputStream().use { it.copyTo(sink) } }
+                                            saved++
+                                        } catch (error: Exception) {
+                                            runCatching { DocumentsContract.deleteDocument(resolver, output) }
+                                            throw error
+                                        }
+                                    } finally { temp.delete() }
+                                } finally { original.delete() }
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                android.util.Log.w("RawStudio", "批量导出单张失败", error)
+                            }
+                        }
+                        saved
+                    } finally { logo?.recycle() }
+                }
+                status = "批量导出完成 · 已保存 $count/${selection.size}"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                status = "批量导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+            } finally { busy = false }
         }
     }
 

@@ -1,3 +1,4 @@
+#include <optional>
 #include <jni.h>
 #include <android/trace.h>
 #include <cstdio>
@@ -186,10 +187,8 @@ struct PreviewFrame {
     }
 };
 
-template<class Frame>
-jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path,
-                        const Parameters& edits, int codec, int quality) {
-    const OutputImage<Frame> image(frame, edits);
+template<class Image>
+jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int codec, int quality) {
     bool ok = false;
     if (codec == 2) {
         ok = write_tiff(image, path);
@@ -205,6 +204,13 @@ jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path,
     const auto result = env->NewIntArray(2);
     if (result) env->SetIntArrayRegion(result, 0, 2, dimensions);
     return result;
+}
+template<class Frame>
+jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, const Parameters& edits,
+                       int codec, int quality, const WatermarkInput* mark) {
+    const OutputImage<Frame> image(frame, edits);
+    if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality);
+    return encode_frame(env, image, path, codec, quality);
 }
 } // namespace
 
@@ -288,21 +294,34 @@ Java_studio_qingying_raw_NativeRaw_renderCpu(JNIEnv* env, jobject, jfloatArray d
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
         jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro, jint destination_space) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro, jint destination_space,
+        jobject stamp, jfloatArray layout) {
     return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
         const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop, copy_floats(env,pro),
             std::clamp(int(destination_space),0,2)};
         if (codec < 0 || codec > 2) throw std::runtime_error("未知的导出格式");
+        std::optional<BitmapFrame> stamp_frame;
+        std::optional<WatermarkInput> mark;
+        auto coordinates = copy_floats(env, layout);
+        if (stamp) {
+            if (coordinates.size() != 9 || coordinates[7] <= 0.f || coordinates[8] <= 0.f ||
+                std::any_of(coordinates.begin(), coordinates.end(), [](float x) { return !std::isfinite(x); }) ||
+                coordinates[0] < 0.f || coordinates[0] > .15f || coordinates[1] < 0.f || coordinates[1] > .6f)
+                throw std::runtime_error("水印布局无效");
+            stamp_frame.emplace(env, stamp);
+            mark.emplace(WatermarkInput{*stamp_frame, coordinates});
+        }
+        const auto* watermark = mark ? &*mark : nullptr;
         switch (kind) {
-            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality);
-            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality);
-            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality);
-            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality);
+            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality, watermark);
+            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality, watermark);
+            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality, watermark);
+            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality, watermark);
             case 4:
-            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality);
-            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality);
+            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality, watermark);
+            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality, watermark);
             default: throw std::runtime_error("未知的源照片格式");
         }
     });

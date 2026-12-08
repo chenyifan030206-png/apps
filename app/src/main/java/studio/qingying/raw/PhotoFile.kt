@@ -23,11 +23,30 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         else -> NativeRaw.filePreview(file.absolutePath, kind, edge)
     }
 
-    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int, space: ExportSpace = ExportSpace.SRGB): IntArray {
+    val metadata: ShotMetadata by lazy { ShotMetadata.read(file) }
+
+    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,
+               space: ExportSpace = ExportSpace.SRGB, watermark: WatermarkSpec? = null,
+               logo: Bitmap? = null, editorProxy: Proxy? = null): IntArray {
+        val layer = watermark?.takeIf { it.enabled }?.let { spec ->
+            val proxy = editorProxy ?: preview(720)
+            val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
+            val portraitTurn = (edits.geometry.turns and 1) == 1
+            val width = crop[if (portraitTurn) 3 else 2]
+            val height = crop[if (portraitTurn) 2 else 3]
+            WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
+        }
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
-            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(), space.ordinal)
-        return if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(),
+            space.ordinal, layer?.stamp, layer?.packet())
+        return try {
+            val size = if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+            if (watermark?.keepExif == true && format != ExportFormat.TIFF) copyOutputExif(file, output, size)
+            size
+        } finally {
+            layer?.stamp?.recycle()
+        }
     }
 
     private inline fun <T> withBitmap(maxEdge: Int?, work: (Bitmap) -> T): T {
