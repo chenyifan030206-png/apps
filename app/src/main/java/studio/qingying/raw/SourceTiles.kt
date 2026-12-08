@@ -1,0 +1,182 @@
+package studio.qingying.raw
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.ColorSpace
+import android.graphics.Rect
+import android.os.CancellationSignal
+import android.util.LruCache
+import androidx.exifinterface.media.ExifInterface
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+internal const val TILE_EDGE = 512
+private const val DiskBudget = 1024L * 1024 * 1024
+private val rasterGenerationLock = Any()
+private val tileWorkers = Executors.newFixedThreadPool(2) { task ->
+    Thread({
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        task.run()
+    }, "qingying-detail")
+}
+
+internal suspend fun <Result> tileWork(action: (CancellationSignal) -> Result): Result =
+    suspendCancellableCoroutine { continuation ->
+        val signal = CancellationSignal()
+        continuation.invokeOnCancellation { signal.cancel() }
+        tileWorkers.execute {
+            if (continuation.isActive) continuation.resumeWith(runCatching { action(signal) })
+        }
+    }
+
+internal data class SourceSession(
+    val sessionId: Long,
+    val sourceFingerprint: String,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val orientation: Int,
+    val provider: NativeTileProvider
+) {
+    val workingColorSpace: String get() = "Linear Rec.2020"
+
+    companion object {
+        private val sequence = AtomicLong()
+        fun open(photo: PhotoFile, cacheDirectory: File, edits: Edits, signal: CancellationSignal): SourceSession {
+            val mark = MessageDigest.getInstance("SHA-256")
+            photo.file.inputStream().buffered().use { input ->
+                val buffer = ByteArray(128 * 1024)
+                while (true) {
+                    signal.throwIfCanceled()
+                    val size = input.read(buffer)
+                    if (size < 0) break
+                    mark.update(buffer, 0, size)
+                }
+            }
+            val fingerprint = mark.digest().joinToString("") { "%02x".format(it) }
+            val orientation = runCatching {
+                ExifInterface(photo.file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val provider = NativeTileProvider.open(photo, cacheDirectory, fingerprint, orientation, edits, signal)
+            return SourceSession(sequence.incrementAndGet(), fingerprint, provider.width, provider.height, orientation, provider)
+        }
+    }
+}
+
+internal class NativeTileProvider private constructor(
+    private val photo: PhotoFile,
+    private val cacheFile: File?,
+    val width: Int,
+    val height: Int
+) {
+    private val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
+
+    fun render(area: TileArea, edits: Edits, signal: CancellationSignal): Bitmap {
+        val basic = floatArrayOf(edits.ev, edits.warmth, edits.tint, edits.contrast, edits.shadows, edits.highlights)
+        val packet = edits.rendererPacket()
+        val pixels = if (cacheFile != null) {
+            NativeRaw.renderTile(cacheFile.absolutePath, null, area.x, area.y, area.width, area.height,
+                edits.crop, basic, packet, signal)
+        } else {
+            editorTrace("qy.tile.region_decode") {
+                (BitmapRegionDecoder.newInstance(photo.file.absolutePath, false)
+                    ?: throw IOException("无法打开 JPEG 区域解码器")).let { decoder ->
+                    try {
+                        val bitmap = decoder.decodeRegion(Rect(area.x, area.y, area.x + area.width, area.y + area.height),
+                            BitmapFactory.Options().apply {
+                                inPreferredConfig = Bitmap.Config.ARGB_8888
+                                inPreferredColorSpace = extendedSrgb
+                            }) ?: throw IOException("JPEG 区域解码失败")
+                        try {
+                            NativeRaw.renderTile("", bitmap, 0, 0, area.width, area.height, 0, basic, packet, signal)
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    } finally {
+                        decoder.recycle()
+                    }
+                }
+            }
+        }
+        signal.throwIfCanceled()
+        return Bitmap.createBitmap(checkNotNull(pixels), area.width, area.height, Bitmap.Config.ARGB_8888)
+    }
+
+    companion object {
+        fun open(photo: PhotoFile, cacheDirectory: File, fingerprint: String, orientation: Int,
+                 edits: Edits, signal: CancellationSignal): NativeTileProvider {
+            if (photo.format == "JPEG" && orientation <= ExifInterface.ORIENTATION_NORMAL &&
+                edits.crop == 0 && edits.canUseGpuPreview()) {
+                val meta = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(photo.file.absolutePath, meta)
+                if (meta.outWidth > 0 && meta.outHeight > 0 && meta.outColorSpace?.isSrgb == true)
+                    return NativeTileProvider(photo, null, meta.outWidth, meta.outHeight)
+            }
+            // Full-size development is serial because LibRaw owns a full demosaiced frame during this call.
+            return synchronized(rasterGenerationLock) {
+                signal.throwIfCanceled()
+                val directory = File(cacheDirectory, "native-tiles").apply { mkdirs() }
+                val file = File(directory, "fp32-v1-$fingerprint.bin")
+                if (!file.isFile) {
+                    var retained = directory.listFiles().orEmpty().filter { it.extension == "bin" }.sumOf(File::length)
+                    val reserve = 45_000_000L * 16 + 16
+                    for (entry in directory.listFiles().orEmpty().sortedBy(File::lastModified)) {
+                        if (retained + reserve <= DiskBudget) break
+                        val length = entry.length()
+                        if (entry.extension == "bin" && entry.delete()) retained -= length
+                    }
+                    val temporary = File.createTempFile("tiles-", ".part", directory)
+                    try {
+                        photo.buildTileStore(temporary, signal)
+                        signal.throwIfCanceled()
+                        if (!temporary.renameTo(file)) throw IOException("无法提交原图细节缓存")
+                    } finally {
+                        temporary.delete()
+                    }
+                }
+                val header = ByteArray(16)
+                file.inputStream().buffered().use { check(it.read(header) == header.size) }
+                val fields = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+                val version = fields.int
+                val width = fields.int
+                val height = fields.int
+                if (version != 1 || width <= 0 || height <= 0 || file.length() != 16 + width.toLong() * height * 16) {
+                    file.delete()
+                    throw IOException("原图细节缓存不完整")
+                }
+                file.setLastModified(System.currentTimeMillis())
+                NativeTileProvider(photo, file, width, height)
+            }
+        }
+    }
+}
+
+internal data class TileArea(val x: Int, val y: Int, val width: Int, val height: Int)
+internal data class DetailTile(val area: TileArea, val bitmap: Bitmap)
+internal class TileStore(budgetBytes: Int) {
+    private data class Key(val edits: Edits, val area: TileArea)
+    private val tiles = object : LruCache<Key, Bitmap>(budgetBytes) {
+        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+    }
+    fun get(edits: Edits, area: TileArea): Bitmap? = tiles.get(Key(edits, area))
+    fun put(edits: Edits, tile: DetailTile) { tiles.put(Key(edits, tile.area), tile.bitmap) }
+}
+
+internal class TileScheduler(private val source: SourceSession, budgetBytes: Int) {
+    private val store = TileStore(budgetBytes)
+
+    suspend fun render(edits: Edits, areas: List<TileArea>, publish: (DetailTile) -> Unit) {
+        for (area in areas) {
+            val bitmap = store.get(edits, area) ?: tileWork { source.provider.render(area, edits, it) }.also {
+                store.put(edits, DetailTile(area, it))
+            }
+            publish(DetailTile(area, bitmap))
+        }
+    }
+}

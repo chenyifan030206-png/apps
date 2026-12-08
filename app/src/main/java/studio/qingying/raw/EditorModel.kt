@@ -78,6 +78,11 @@ data class Edits(
 
 internal object NativeRaw {
     init { System.loadLibrary("qingying") }
+    external fun buildTileStore(source: String, bitmap: Bitmap?, kind: Int, destination: String,
+                                cancellation: CancellationSignal)
+    external fun renderTile(path: String, bitmap: Bitmap?, left: Int, top: Int, width: Int, height: Int,
+                            crop: Int, basic: FloatArray, pro: FloatArray?,
+                            cancellation: CancellationSignal): IntArray?
     external fun decode(path: String, edge: Int = 1400): Proxy
     external fun isRaw(path: String): Boolean
     external fun rasterPreview(bitmap: Bitmap, edge: Int = 1400): Proxy
@@ -99,6 +104,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val store = app.getSharedPreferences("raw_projects", Context.MODE_PRIVATE)
     private val editSaver = ProjectEditSaver(store)
     private val cache = app.cacheDir
+    var tileSource by mutableStateOf<PhotoFile?>(null)
+        private set
     private var input: PhotoFile? = null
     private var source: Uri? = null
     private var editorSequence: List<String> = emptyList()
@@ -437,6 +444,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 source = uri
                 editorSequence = if (uri.toString() in sequence) sequence else listOf(uri.toString())
                 input = loaded.second
+                tileSource = loaded.second
                 inputFormat = loaded.second.format
                 staged = null
                 title = loaded.first

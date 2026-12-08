@@ -99,10 +99,12 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
 }
 
 internal class PhotoNavigation {
+    var actualPixels by mutableStateOf(false)
     var zoom by mutableFloatStateOf(1f)
     var pan by mutableStateOf(Offset.Zero)
 
     fun fit() {
+        actualPixels = false
         zoom = 1f
         pan = Offset.Zero
     }
@@ -282,7 +284,8 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                         transformed = true
                         val centroid = event.calculateCentroid(useCurrent = false)
                         if (centroid != Offset.Unspecified) {
-                            val next = (navigation.zoom * event.calculateZoom()).coerceIn(1f, 5f)
+                            navigation.actualPixels = false
+                            val next = (navigation.zoom * event.calculateZoom()).coerceIn(1f, 24f)
                             val anchor = centroid - center
                             navigation.pan = clampPan(anchor + (pan() - anchor) * (next / navigation.zoom) + event.calculatePan(), next)
                             navigation.zoom = next
@@ -305,9 +308,11 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             Text("兼容预览", Modifier.align(Alignment.TopEnd).padding(7.dp),
                 color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall)
         }
-        if (navigation.zoom > 1f && !before && tool == null) {
-            Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp), shape = MaterialTheme.shapes.small) {
-                TextButton(onClick = navigation::fit) { Text("适合屏幕") }
+        model.tileSource?.let { source ->
+            val region = currentRegion(surfaceSize)
+            if (region.width > 1 && region.height > 1) {
+                val detailEdits = if (before) Edits(crop = edits.crop, geometry = edits.geometry) else edits
+                DetailTiles(source, detailEdits, navigation, region, !before && tool == null, Modifier.fillMaxSize())
             }
         }
         if (before) {

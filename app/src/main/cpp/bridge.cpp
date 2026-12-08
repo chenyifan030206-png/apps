@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "encode.hpp"
+#include "native_tiles.hpp"
 #include "legacy.hpp"
 #include "modern.hpp"
 #include <libraw/libraw.h>
@@ -361,5 +362,66 @@ Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jflo
         const auto a=env->NewIntArray(jsize(pixels.size()));
         if(a) env->SetIntArrayRegion(a,0,jsize(pixels.size()),pixels.data());
         return a;
+    });
+}
+
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_buildTileStore(JNIEnv* env, jobject, jstring source, jobject bitmap,
+        jint kind, jstring destination, jobject signal) {
+    guarded<jboolean>(env, [&] {
+        const NativeTrace trace("qy.tile.full_develop");
+        const Utf input(env, source), output(env, destination);
+        const auto is_cancelled = env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z");
+        const auto cancelled = [&] { return env->CallBooleanMethod(signal, is_cancelled); };
+        if (cancelled()) return jboolean(false);
+        const auto write = [&](const auto& frame) { write_tile_raster(frame, output.get(), cancelled); };
+        switch (kind) {
+            case 0: write(RawFrame(input.get(), false)); break;
+            case 1: write(BitmapFrame(env, bitmap)); break;
+            case 2: write(TiffFrame(input.get())); break;
+            case 3: write(LegacyFrame(input.get())); break;
+            case 4: case 5: write(Jpeg2000Frame(input.get(), kind == 5)); break;
+            case 6: write(JpegXlFrame(input.get())); break;
+            default: throw std::runtime_error("原图格式不可用于分块预览");
+        }
+        return jboolean(true);
+    });
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_studio_qingying_raw_NativeRaw_renderTile(JNIEnv* env, jobject, jstring path, jobject bitmap,
+        jint left, jint top, jint width, jint height, jint crop, jfloatArray basic, jfloatArray pro,
+        jobject signal) {
+    return guarded<jintArray>(env, [&]() -> jintArray {
+        const NativeTrace trace("qy.tile.develop");
+        const auto is_cancelled = env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z");
+        const auto cancelled = [&] { return env->CallBooleanMethod(signal, is_cancelled); };
+        const auto values = copy_floats(env, basic);
+        if (values.size() != 6 || width <= 0 || width > 512 || height <= 0 || height > 512)
+            throw std::runtime_error("无效的原图分块尺寸或参数");
+        const Parameters edits{values[0],values[1],values[2],values[3],values[4],values[5],crop,copy_floats(env,pro)};
+        const auto render = [&](const auto& frame) -> jintArray {
+            const OutputImage output(frame, edits, false);
+            if (left < 0 || top < 0 || left > output.crop.w - width || top > output.crop.h - height)
+                throw std::runtime_error("原图分块超出照片边界");
+            std::vector<jint> pixels(size_t(width) * height);
+            for (int y = 0; y < height; ++y) {
+                if ((y & 15) == 0 && cancelled()) return nullptr;
+                for (int x = 0; x < width; ++x) {
+                    const auto px = output.pixel(left + x, top + y);
+                    const auto rgb = preview_over_white(px.rgb, px.alpha);
+                    pixels[size_t(y) * width + x] = static_cast<jint>(
+                        0xff000000u | (encode(rgb[0]) << 16) | (encode(rgb[1]) << 8) | encode(rgb[2]));
+                }
+            }
+            if (cancelled()) return nullptr;
+            const auto array = env->NewIntArray(jsize(pixels.size()));
+            if (array) env->SetIntArrayRegion(array, 0, jsize(pixels.size()), pixels.data());
+            return array;
+        };
+        if (bitmap) return render(BitmapFrame(env, bitmap));
+        const Utf input(env, path);
+        return render(MappedTileRaster(input.get()));
     });
 }
