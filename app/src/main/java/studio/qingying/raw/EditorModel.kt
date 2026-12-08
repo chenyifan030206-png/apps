@@ -136,6 +136,22 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private var savedProject: Pair<String, Edits>? = null
     var dragPreview by mutableStateOf(false)
         private set
+    val navigation = PhotoNavigation()
+    var panelDragging by mutableStateOf(false)
+    var recentTool by mutableIntStateOf(store.getInt("editor-tool", 1))
+        private set
+
+    fun selectTool(page: Int) {
+        finishEdit()
+        preview(null)
+        photoTool = null
+        if (page != 8) overlayMask = null
+        if (recentTool != page) {
+            recentTool = page
+            store.edit().putInt("editor-tool", page).apply()
+        }
+    }
+
     var selectedMask by mutableStateOf<String?>(null)
     var overlayMask by mutableStateOf<String?>(null)
     var photoTool by mutableStateOf<PhotoTool?>(null)
@@ -395,6 +411,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 undoStack.clear()
                 redoStack.clear()
                 refreshHistory()
+                navigation.fit()
                 proxy = loaded.third
                 autoFrame = null
                 autoStats = null

@@ -24,6 +24,14 @@ internal fun Edits.canUseGpuPreview(): Boolean =
     geometry == Geometry() && masks.isEmpty() && pro.lut == null && pro.curves.isEmpty() &&
         pro.hsl.isEmpty() && pro.wheels.isEmpty() && pro.mono.isEmpty() && pro.values.keys.all(gpuControls::contains)
 
+internal data class CanvasRegion(val left: Float, val top: Float, val width: Float, val height: Float) {
+    val centerX get() = left + width * .5f
+    val centerY get() = top + height * .5f
+    companion object {
+        fun full(width: Int, height: Int) = CanvasRegion(0f, 0f, width.toFloat(), height.toFloat())
+    }
+}
+
 internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(context) {
     private val renderer = PreviewRenderer { post { failed() } }
 
@@ -35,20 +43,21 @@ internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun submit(frame: Proxy, edits: Edits, zoom: Float, panX: Float, panY: Float) {
-        val next = PreviewState(frame, edits, zoom, panX, panY)
+    fun submit(frame: Proxy, edits: Edits, zoom: Float, panX: Float, panY: Float, region: CanvasRegion) {
+        val next = PreviewState(frame, edits, zoom, panX, panY, region)
         if (renderer.state == next) return
         renderer.state = next
         requestRender()
     }
 }
 
-private data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float)
+private data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float, val region: CanvasRegion)
 
 private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Renderer {
     @Volatile var state: PreviewState? = null
     private var uploaded: Proxy? = null
     private var program = 0
+    private var submittedEdits: Edits? = null
     private var texture = 0
     private var width = 0
     private var height = 0
@@ -57,6 +66,7 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         guarded {
             uploaded = null
+            submittedEdits = null
             program = GL.glCreateProgram()
             val vertex = shader(GL.GL_VERTEX_SHADER, vertexSource)
             val fragment = shader(GL.GL_FRAGMENT_SHADER, fragmentSource)
@@ -125,30 +135,34 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                 editorCounter("qy.source_texture_height", current.frame.height.toLong())
             }
             val p = current.edits
-            val matrix = NativeRaw.matrix(p.ev, p.warmth, p.tint)
-            for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
-            GL.glUniform3f(locations[3], p.contrast, p.shadows, p.highlights)
-            val pro = p.pro
-            GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
-            GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
-                pro[Control.ToneLights], pro[Control.ToneHighlights])
-            GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
+            if (submittedEdits != p) {
+                val matrix = NativeRaw.matrix(p.ev, p.warmth, p.tint)
+                for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
+                GL.glUniform3f(locations[3], p.contrast, p.shadows, p.highlights)
+                val pro = p.pro
+                GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
+                GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
+                    pro[Control.ToneLights], pro[Control.ToneHighlights])
+                GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
+                submittedEdits = p
+            }
             val (cw, ch) = cropSize(current.frame.width, current.frame.height, p.crop)
             GL.glUniform4f(locations[4], ((current.frame.width - cw) / 2).toFloat() / current.frame.width,
                 ((current.frame.height - ch) / 2).toFloat() / current.frame.height,
                 cw.toFloat() / current.frame.width, ch.toFloat() / current.frame.height)
             GL.glUniform1i(locations[5], 0)
             GL.glUniform1i(locations[6], if (current.frame.sceneReferred) 1 else 0)
-            val scale = min(width.toFloat() / cw, height.toFloat() / ch)
-            val vw = (cw * scale).roundToInt()
-            val vh = (ch * scale).roundToInt()
-            val left = (width - vw) / 2
-            val bottom = (height - vh) / 2
+            val region = current.region
+            val fit = min(region.width / cw, region.height / ch) * current.zoom
             GL.glViewport(0, 0, width, height)
-            GL.glUniform4f(locations[7], vw * current.zoom / width, vh * current.zoom / height,
-                (2f * (left + vw * .5f + current.panX) - width) / width,
-                (2f * (bottom + vh * .5f - current.panY) - height) / height)
+            GL.glUniform4f(locations[7], cw * fit / width, ch * fit / height,
+                2f * (region.centerX + current.panX * region.width) / width - 1f,
+                1f - 2f * (region.centerY + current.panY * region.height) / height)
+            GL.glEnable(GL.GL_SCISSOR_TEST)
+            GL.glScissor(region.left.roundToInt(), (height - region.top - region.height).roundToInt(),
+                region.width.roundToInt().coerceAtLeast(1), region.height.roundToInt().coerceAtLeast(1))
             editorTrace("qy.gpu_submit") { GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4) }
+            GL.glDisable(GL.GL_SCISSOR_TEST)
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }
