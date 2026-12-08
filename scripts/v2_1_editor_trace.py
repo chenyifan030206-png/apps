@@ -51,7 +51,7 @@ def bounds(node):
 
 def trace_config(duration):
     return f'''
-buffers {{ size_kb: 32768 fill_policy: RING_BUFFER }}
+buffers {{ size_kb: 131072 fill_policy: RING_BUFFER }}
 duration_ms: {duration * 1000}
 data_sources {{
   config {{

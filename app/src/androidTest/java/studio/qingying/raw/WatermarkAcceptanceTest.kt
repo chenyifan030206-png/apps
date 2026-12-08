@@ -72,7 +72,14 @@ class WatermarkAcceptanceTest {
                         assertEquals(preview.width, check.width)
                         assertEquals(preview.height, check.height)
                         assertTrue(exports.add(digest(out)))
-                        if (!template.overlay) assertEquals(template.background, check.getPixel(0, check.height - 1))
+                        if (!template.overlay) {
+                            assertEquals(template.background, check.getPixel(0, check.height - 1))
+                            val labelStart = (layout.top * preview.height).roundToInt()
+                            val previewInk = (labelStart until preview.height).count { y ->
+                                (0 until preview.width).any { x -> preview.getPixel(x, y) != template.background }
+                            }
+                            assertTrue("Preview lost the stamp for $template", previewInk >= 4)
+                        }
                     } finally { check.recycle() }
                 } finally {
                     layout.stamp.recycle()
@@ -93,6 +100,14 @@ class WatermarkAcceptanceTest {
                 assertEquals(ExifInterface.ORIENTATION_NORMAL, getAttributeInt(ExifInterface.TAG_ORIENTATION, -1))
                 assertEquals(size[0], getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, -1))
                 assertEquals(size[1], getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, -1))
+            }
+            val pngExif = File(samples, "retained.png")
+            val pngSize = photo.export(pngExif, edits, ExportFormat.PNG, 95,
+                watermark = WatermarkSpec(true, WatermarkTemplate.Gallery, keepExif = true), editorProxy = proxy)
+            ExifInterface(pngExif.absolutePath).apply {
+                assertEquals("ILCE-7CM2", getAttribute(ExifInterface.TAG_MODEL))
+                assertEquals(ExifInterface.ORIENTATION_NORMAL, getAttributeInt(ExifInterface.TAG_ORIENTATION, -1))
+                assertEquals(pngSize[0], getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, -1))
             }
             assertEquals(before, digest(source))
         } finally {

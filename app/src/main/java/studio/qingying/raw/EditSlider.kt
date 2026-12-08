@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -40,6 +41,8 @@ internal fun EditSlider(label: String, current: Float, range: ClosedFloatingPoin
     val track = MaterialTheme.colorScheme.outline
     val valueLabel = MaterialTheme.colorScheme.onSurface
     val span = range.endInclusive - range.start
+    val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
+    val valueWidth = if (unit.isEmpty()) 64.dp else 76.dp * fontScale
 
     Row(Modifier.fillMaxWidth().height(if (selection?.current == null) 52.dp else 60.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -130,9 +133,9 @@ internal fun EditSlider(label: String, current: Float, range: ClosedFloatingPoin
                 drawLine(track, Offset(zero, y - 4.dp.toPx()), Offset(zero, y + 4.dp.toPx()), 1.dp.toPx())
             drawCircle(if (enabled) accent else track, 7.dp.toPx(), Offset(knob, y))
         }
-        TextButton(onClick = { input = formatted }, enabled = enabled, modifier = Modifier.width(76.dp),
+        TextButton(onClick = { input = formatted }, enabled = enabled, modifier = Modifier.width(valueWidth),
             contentPadding = PaddingValues(horizontal = 4.dp)) {
-            Text(formatted + unit, textAlign = TextAlign.End, color = valueLabel, maxLines = 1)
+            Text(formatted + unit, Modifier.fillMaxWidth(), textAlign = TextAlign.End, color = valueLabel, maxLines = 1)
         }
     }
     input?.let { text ->

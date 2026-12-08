@@ -55,7 +55,7 @@ internal data class ShotMetadata(
                 return value?.takeIf { it.isFinite() && it > 0 }
             }
             fun display(value: Double) = String.format(Locale.ROOT, "%.2f", value).trimEnd('0').trimEnd('.')
-            val iso = number(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY) ?: number(ExifInterface.TAG_ISO_SPEED_RATINGS)
+            val iso = number(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
             val shutter = number(ExifInterface.TAG_EXPOSURE_TIME)?.let {
                 if (it >= 1.0) "${display(it)} s" else {
                     val denominator = (1.0 / it).roundToInt().coerceAtLeast(1)
@@ -124,11 +124,13 @@ internal class WatermarkLayer(val stamp: Bitmap, val border: Float, val footer: 
         val borderPx = (border * short).roundToInt()
         val footerPx = (footer * short).roundToInt()
         val out = Bitmap.createBitmap(source.width + 2*borderPx, source.height + 2*borderPx + footerPx, Bitmap.Config.ARGB_8888)
+        val stampBounds = RectF(left * out.width, top * out.height,
+            (left + width) * out.width, (top + height) * out.height)
         Canvas(out).apply {
             if (borderPx > 0 || footerPx > 0) drawColor(background)
             val brush = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             drawBitmap(source, borderPx.toFloat(), borderPx.toFloat(), brush)
-            drawBitmap(stamp, null, RectF(left*out.width, top*out.height, (left+width)*out.width, (top+height)*out.height), brush)
+            drawBitmap(stamp, null, stampBounds, brush)
         }
         return out
     }
@@ -257,7 +259,7 @@ internal fun copyOutputExif(input: File, output: File, dimensions: IntArray) {
     val source = runCatching { ExifInterface(input.absolutePath) }.getOrNull() ?: return
     val tags = listOf(ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_LENS_MODEL,
         ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME,
-        ExifInterface.TAG_ISO_SPEED_RATINGS, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
         "ExposureBiasValue", "ExposureProgram", "MeteringMode", "Flash", "WhiteBalance", "Artist", "Copyright")
     ExifInterface(output.absolutePath).apply {
         for (tag in tags) source.getAttribute(tag)?.let { setAttribute(tag, it) }
