@@ -4,15 +4,18 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -21,6 +24,7 @@ import java.util.UUID
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.security.MessageDigest
 import kotlin.math.*
 
 data class Proxy(val width: Int, val height: Int, val rgb: FloatArray, val camera: String, val iso: Float,
@@ -91,7 +95,37 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val cache = app.cacheDir
     private var input: PhotoFile? = null
     private var source: Uri? = null
-    private var reopen: Uri? = store.getString("last", null)?.let(Uri::parse)
+    private var editorSequence: List<String> = emptyList()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
+    private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
+    var catalog by mutableStateOf(runCatching {
+        PhotoCatalog.decode(store.getString("library-v1", "").orEmpty())
+    }.getOrDefault(PhotoCatalog()))
+        private set
+    var inLibrary by mutableStateOf(true)
+        private set
+    var libraryAlbum by mutableStateOf<String?>(null)
+    var libraryRating by mutableIntStateOf(-1)
+    var libraryExact by mutableStateOf(false)
+    var libraryQuery by mutableStateOf("")
+    var librarySort by mutableStateOf(LibrarySort.Recent)
+    val visiblePhotos: List<LibraryPhoto>
+        get() = catalog.visible(libraryAlbum, libraryRating, libraryExact, librarySort, libraryQuery)
+    val currentPhoto: LibraryPhoto?
+        get() = catalog.photos.find { it.uri == source?.toString() }
+    val recentPhoto: LibraryPhoto?
+        get() {
+            val recent = source?.toString() ?: store.getString("last", null)
+            return catalog.photos.find { it.uri == recent }
+        }
+
+    var autoAnalyzing by mutableStateOf(false)
+        private set
+    private var autoFrame: Proxy? = null
+    private var autoStats: PhotoStats? = null
+    private var autoBaseline: Edits? = null
+    private var autoResult: Edits? = null
     private val undoStack = ArrayDeque<Edits>()
     private val redoStack = ArrayDeque<Edits>()
     private var gestureStart: Edits? = null
@@ -140,11 +174,185 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     init {
         // This folder contains only fully disposable source copies and staged JPEGs.
         cache.listFiles()?.filter { it.name.startsWith("rawstudio-") }?.forEach(File::delete)
-        reopen?.let { open(it, restore = true) }
+        migrateCatalog()
+    }
+
+    private fun migrateCatalog() {
+        if (store.getBoolean("library-migrated", false)) return
+        val last = store.getString("last", null)
+        val legacy = store.all.toList().mapNotNull { (uri, value) ->
+            if (!uri.startsWith("content://") || value !is String || !value.contains("\"crop\"")) null else uri to value
+        }
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                legacy.mapNotNull { (key, value) ->
+                    val uri = Uri.parse(key)
+                    val name = runCatching { displayName(uri) }.getOrNull() ?: return@mapNotNull null
+                    val adjusted = runCatching { Edits.read(value) != Edits() }.getOrDefault(false)
+                    LibraryPhoto(key, name, added = if (key == last) 1L else 0L, edited = adjusted)
+                }
+            }
+            changeCatalog { current ->
+                val known = current.photos.mapTo(HashSet(), LibraryPhoto::uri)
+                entries.filterNot { it.uri in known }.fold(current, PhotoCatalog::register)
+            }
+            store.edit().putBoolean("library-migrated", true).apply()
+        }
+    }
+
+    private fun changeCatalog(transform: (PhotoCatalog) -> PhotoCatalog) {
+        val next = transform(catalog)
+        if (next == catalog) return
+        catalog = next
+        store.edit().putString("library-v1", next.encode()).apply()
+    }
+
+    fun createAlbum(name: String): Boolean {
+        val before = catalog
+        changeCatalog { it.createAlbum(name) }
+        if (before == catalog) return false
+        libraryAlbum = catalog.albums.last().id
+        return true
+    }
+
+    fun renameAlbum(id: String, name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isBlank() || catalog.albums.any { it.id != id && it.name.equals(trimmed.take(60), true) }) return false
+        changeCatalog { it.renameAlbum(id, trimmed) }
+        return true
+    }
+
+    fun deleteAlbum(id: String) {
+        changeCatalog { it.deleteAlbum(id) }
+        if (libraryAlbum == id) libraryAlbum = null
+    }
+
+    fun setAlbumMembership(id: String, photos: Set<String>, included: Boolean) =
+        changeCatalog { it.setMembership(id, photos, included) }
+
+    fun rate(uri: String, stars: Int) = changeCatalog { it.rate(uri, stars) }
+
+    fun showLibrary() {
+        finishEdit()
+        preview(null)
+        photoTool = null
+        overlayMask = null
+        if (!busy) status = ""
+        inLibrary = true
+    }
+
+    fun openNeighbor(step: Int) {
+        val current = source?.toString() ?: return
+        val index = editorSequence.indexOf(current)
+        if (index >= 0) editorSequence.getOrNull(index + step)?.let { open(Uri.parse(it), restore = true) }
+    }
+
+    fun importPhotos(uris: List<Uri>, toAlbum: String?) {
+        if (busy || uris.isEmpty()) return
+        val files = uris.distinct()
+        busy = true
+        status = "正在导入照片…"
+        viewModelScope.launch {
+            try {
+                val imported = withContext(Dispatchers.IO) {
+                    files.mapNotNull { uri ->
+                        runCatching {
+                            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            val (name, file) = stagePhoto(uri)
+                            try {
+                                val photo = PhotoFile.identify(file, name)
+                                val modified = store.getString(uri.toString(), null)?.let {
+                                    runCatching { Edits.read(it) != Edits() }.getOrDefault(false)
+                                } ?: false
+                                LibraryPhoto(uri.toString(), name, photo.format, edited = modified)
+                            } finally {
+                                file.delete()
+                            }
+                        }.getOrElse { error -> if (error is CancellationException) throw error else null }
+                    }
+                }
+                changeCatalog { current ->
+                    val updated = imported.fold(current, PhotoCatalog::register)
+                    if (toAlbum == null) updated else updated.setMembership(toAlbum, imported.mapTo(HashSet(), LibraryPhoto::uri), true)
+                }
+                status = if (imported.size == files.size) "已导入 ${imported.size} 张照片"
+                    else "已导入 ${imported.size} 张 · ${files.size - imported.size} 张无法读取"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    suspend fun thumbnail(photo: LibraryPhoto): Bitmap? = withContext(thumbnailDispatcher) {
+        val saved = store.getString(photo.uri, null)
+        val hash = MessageDigest.getInstance("SHA-256").digest((photo.uri + "\n" + saved.orEmpty()).toByteArray())
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        val file = File(thumbnailDir, "$hash.png")
+        try {
+            if (file.isFile) BitmapFactory.decodeFile(file.path)?.let { return@withContext it }
+            val (_, frame) = readTransient(Uri.parse(photo.uri))
+            val state = saved?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
+            val bitmap = state.professionalPreview(frame.reduced(235))
+            runCatching {
+                val temp = File.createTempFile("preview-", ".part", thumbnailDir)
+                try {
+                    if (temp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }) temp.renameTo(file)
+                } finally {
+                    temp.delete()
+                }
+            }
+            bitmap
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun applyAuto(mode: SmartMode = SmartMode.Natural, strength: Float = 1f,
+                  light: Boolean = true, color: Boolean = true, effects: Boolean = false,
+                  reuseBaseline: Boolean = false) {
+        val frame = proxy ?: return
+        if (busy || autoAnalyzing || (!reuseBaseline && !light && !color && !effects)) return
+        finishEdit()
+        autoAnalyzing = true
+        status = "正在分析照片…"
+        viewModelScope.launch {
+            try {
+                val stats = autoStats.takeIf { autoFrame === frame }
+                    ?: withContext(Dispatchers.Default) { SmartAdjustEngine.analyze(frame) }
+                if (proxy !== frame || inLibrary || busy) return@launch
+                val base = if (reuseBaseline && autoFrame === frame && autoResult == edits) autoBaseline ?: edits else edits
+                val proposed = SmartAdjustEngine.propose(stats, mode)
+                val result = SmartAdjustEngine.apply(base, proposed, strength, light, color, effects)
+                val changed = result != edits
+                update(result)
+                finishEdit()
+                autoFrame = frame
+                autoStats = stats
+                autoBaseline = base
+                autoResult = result
+                status = if (changed) "已应用 · ${mode.title}" else "已是当前建议值"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                status = "自动调色失败 · ${error.localizedMessage}"
+            } finally {
+                autoAnalyzing = false
+                if (status == "正在分析照片…") status = ""
+            }
+        }
     }
 
     fun open(uri: Uri, restore: Boolean = false) {
         if (busy) return
+        val sequence = if (inLibrary) visiblePhotos.map(LibraryPhoto::uri) else editorSequence
+        if (uri == source && proxy != null) {
+            status = ""
+            if (uri.toString() in sequence) editorSequence = sequence
+            inLibrary = false
+            return
+        }
         finishEdit()
         busy = true
         status = "正在读取照片…"
@@ -165,6 +373,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 }
                 input?.file?.delete()
                 source = uri
+                editorSequence = if (uri.toString() in sequence) sequence else listOf(uri.toString())
                 input = loaded.second
                 inputFormat = loaded.second.format
                 staged = null
@@ -181,7 +390,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 redoStack.clear()
                 refreshHistory()
                 proxy = loaded.third
+                autoFrame = null
+                autoStats = null
+                autoBaseline = null
+                autoResult = null
+                changeCatalog { it.register(LibraryPhoto(uri.toString(), title, inputFormat, edited = edits != Edits())) }
                 saveEdits(edits)
+                inLibrary = false
                 status = ""
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -194,9 +409,12 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun displayName(uri: Uri): String? =
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+
     private fun stagePhoto(uri: Uri):Pair<String,File> {
-        val name=resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)
-            ?.use { if(it.moveToFirst()) it.getString(0) else null } ?: "原始照片"
+        val name = displayName(uri) ?: "原始照片"
         val file=File.createTempFile("rawstudio-", ".image",cache)
         try {
             val stream=resolver.openInputStream(uri) ?: throw IOException("文件不可读取")
@@ -471,6 +689,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 if (undoStack.size == 64) undoStack.removeFirst()
                 undoStack.addLast(it)
                 redoStack.clear()
+                refreshCatalogEdited()
             }
         }
         gestureStart = null
@@ -485,6 +704,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         redoStack.addLast(edits)
         edits = previous
         saveEdits(edits)
+        refreshCatalogEdited()
         refreshHistory()
     }
 
@@ -495,6 +715,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         undoStack.addLast(edits)
         edits = next
         saveEdits(edits)
+        refreshCatalogEdited()
         refreshHistory()
     }
 
@@ -631,6 +852,10 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val p=Preset("clipboard","复制调整","",copied)
         update(Presets.apply(edits,p,1f,light,color,effects))
         finishEdit()
+    }
+
+    private fun refreshCatalogEdited() {
+        source?.toString()?.let { uri -> changeCatalog { it.markEdited(uri, edits != Edits()) } }
     }
 
     private fun saveEdits(value: Edits) {

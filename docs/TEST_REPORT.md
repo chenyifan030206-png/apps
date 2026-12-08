@@ -52,3 +52,13 @@ Android 15 x86_64 模拟器按 4096 和 16384 字节页面分别执行完整套�
 全套使用上文 0.2 的样本参数，移除 class 过滤运行即可。新测试分别为 ProfessionalAcceptanceTest、PresetAcceptanceTest、LocalEditingAcceptanceTest、StyleAndColorAcceptanceTest、PersonMaskAcceptanceTest 和 SceneAcceptanceTest。
 
 新增场景图由 `python scripts/fetch-professional-scenes.py <fixtures>` 下载并校验。按前述流程将图复制至测试应用的 `files/`。人像分割用例另需以 `pro-portrait.jpg` 保存[测试肖像](https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=768&q=85)，SHA-256 为 `dec96bc5986549c7ae44e43c717068e80b770f05e0b41044044af11093eee66e`。样本采用 [Unsplash License](https://unsplash.com/license)。
+
+## 1.0.1 图库与编辑工作区
+
+启动进入本地图库，旧版有读取权限的照片和已存调整迁移到图库。首次打开编辑工作区时展示光线。星级、相册及其成员保存在应用内，可按最低星级、确切星级或未评分筛选。
+
+- 用模拟器系统文件选择器批量导入两张照片并加入同一相册；验证了新建相册、打 4 星、重启加载原评级、“至少 5 星”隐藏和“仅 4 星”显示。另验证横滑可在当前相册的照片间切换。
+- 真正点击自动后，实拍 JPEG 的曝光从 1.25 EV 更新为 0.87 EV。点击高级自动中的人像优化后，光线面板显示 1.27 EV。仪器化测试使用 JPEG 和 RAW 验证六种模式均改变预览像素，保留无关参数并支持编辑状态往返。
+- 用截图逐像素比较照片区，确认长按显示修改前，松手恢复相同的已编辑预览。工具分隔条在竖屏和横屏都能拖动；实测双击缩放、拖动照片和恢复适屏。
+- APK 签名以及两个 ABI 共六份原生库的 ZIP/ELF 16 KB 对齐检查通过。真机触控和横屏适配尚未验收。
+- Android 15 4 KB 和 16 KB 模拟器各通过 19 项完整仪器化测试，分别用时 106.1 秒和 105.7 秒。

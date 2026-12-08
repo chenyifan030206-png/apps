@@ -30,7 +30,7 @@ internal fun Proxy.reduced(edge: Int): Proxy {
         val i = y*w+x
         val j = sy*width+sx
         rgb.copyInto(out,i*3,j*3,j*3+3)
-        if (opacity != null && alpha != null) opacity[i]=alpha[j]
+        if (opacity != null) opacity[i]=alpha[j]
     }
     return copy(width=w,height=h,rgb=out,alpha=opacity)
 }
@@ -38,7 +38,7 @@ internal fun Proxy.reduced(edge: Int): Proxy {
 internal object SmartAdjustEngine {
     fun analyze(frame: Proxy, edits: Edits = Edits()): PhotoStats {
         val small = frame.reduced(130)
-        val bitmap = if (edits.pro == Pros()) edits.cpuPreview(small) else edits.professionalPreview(small)
+        val bitmap = if (edits.pro == Pros() && edits.crop == 0 && edits.geometry == Geometry() && edits.masks.isEmpty()) edits.cpuPreview(small) else edits.professionalPreview(small)
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
@@ -114,6 +114,9 @@ internal object SmartAdjustEngine {
         }
         val range = s.high-s.low
         var pro = Pros().set(Control.Vibrance, ((.26f-s.saturation)*1.2f*strength).coerceIn(-.28f,.37f))
+            .set(Control.Whites, ((.91f-s.high)*.52f-s.clipped*.6f).coerceIn(-.28f,.27f))
+            .set(Control.Blacks, ((.13f-s.low)*.64f-s.dark*.12f).coerceIn(-.24f,.18f))
+            .set(Control.Saturation, ((.30f-s.saturation)*.26f).coerceIn(-.12f,.11f))
             .set(Control.Compression, (s.clipped*2f + s.dark*.24f).coerceIn(0f,.55f))
             .set(Control.Denoise, (s.noise * (if(mode==SmartMode.Night) 16f else 8f)).coerceIn(0f,.42f))
         if (mode == SmartMode.Landscape || mode == SmartMode.Professional)
@@ -133,21 +136,23 @@ internal object SmartAdjustEngine {
     }
 
     fun apply(current: Edits, proposed: Edits, strength: Float, light:Boolean, color:Boolean, effects:Boolean): Edits {
-        fun m(a:Float,b:Float) = a+(b-a)*strength
+        if (strength <= 0f) return current
+        fun m(a:Float,b:Float) = if (strength >= 1f) b else a+(b-a)*strength
         var result=current
         if(light) result=result.copy(ev=m(current.ev,proposed.ev),contrast=m(current.contrast,proposed.contrast),
             highlights=m(current.highlights,proposed.highlights),shadows=m(current.shadows,proposed.shadows))
         if(color) result=result.copy(warmth=m(current.warmth,proposed.warmth),tint=m(current.tint,proposed.tint))
         var p=result.pro
-        for(c in Control.entries) {
-            if(c.name !in proposed.pro.values) continue
-            val use = when(c) {
-                Control.Compression -> light
-                Control.Vibrance, Control.SkinProtection -> color
-                else -> effects
-            }
-            if(use) p=p.set(c,m(current.pro[c],proposed.pro[c]))
-        }
+        val lightControls = listOf(Control.Whites, Control.Blacks, Control.Compression)
+        val colorControls = listOf(Control.Vibrance, Control.Saturation)
+        val optionalColor = listOf(Control.SkinProtection)
+        val optionalEffects = listOf(Control.Denoise, Control.Clarity, Control.Dehaze, Control.Texture,
+            Control.ChromaNoise, Control.Fade)
+        if(light) for(c in lightControls) p=p.set(c,m(current.pro[c],proposed.pro[c]))
+        if(color) for(c in colorControls+optionalColor.filter { it.name in proposed.pro.values })
+            p=p.set(c,m(current.pro[c],proposed.pro[c]))
+        if(effects) for(c in optionalEffects.filter { it.name in proposed.pro.values })
+            p=p.set(c,m(current.pro[c],proposed.pro[c]))
         if (color && proposed.pro.wheels.isNotEmpty()) {
             p=p.copy(wheels=p.wheels+proposed.pro.wheels.mapValues { (key,value) ->
                 if(key%3==0) value else m(current.pro.wheels[key]?:0f,value)

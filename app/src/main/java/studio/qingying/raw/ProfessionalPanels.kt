@@ -273,29 +273,25 @@ private fun Wheel(modifier:Modifier,hue:Float,saturation:Float,change:(Float,Flo
 @Composable
 internal fun SmartPanel(model: EditorModel) {
     var mode by remember { mutableIntStateOf(0) }
-    var strength by remember { mutableFloatStateOf(.8f) }
+    var strength by remember { mutableFloatStateOf(1f) }
     var light by remember { mutableStateOf(true) }
     var color by remember { mutableStateOf(true) }
     var effects by remember { mutableStateOf(true) }
-    val stats=rememberStats(model.proxy,Edits())
-    val base=stats?.let { SmartAdjustEngine.propose(it,SmartMode.entries[mode]) }
-    val next=base?.let { SmartAdjustEngine.apply(model.edits,it,strength,light,color,effects) }
-    Options(SmartMode.entries.map { it.title },mode){mode=it}
-    if(stats!=null) {
-        Histogram(stats)
-        Text("阴影占比 ${(stats.dark*100).toInt()}% · 高光裁切 ${(stats.clipped*100).toInt()}%")
+    val enabled = !model.autoAnalyzing && !model.busy
+    fun apply() = model.applyAuto(SmartMode.entries[mode], strength, light, color, effects, reuseBaseline = true)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SmartMode.entries.forEachIndexed { index, choice ->
+            FilterChip(mode == index, { mode = index; apply() }, label = { Text(choice.title) }, enabled = enabled)
+        }
     }
-    EditSlider("强度",strength,0f..1f,true,"",{strength=it},{},.8f)
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        FilterChip(light,{light=!light},{Text("光线")})
-        FilterChip(color,{color=!color},{Text("白平衡与色彩")})
-        FilterChip(effects,{effects=!effects},{Text("效果与细节")})
+    EditSlider("强度", strength, 0f..1f, enabled, "", { strength = it }, ::apply, 1f)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(light, { light = !light; apply() }, { Text("光线") }, enabled = enabled)
+        FilterChip(color, { color = !color; apply() }, { Text("白平衡与色彩") }, enabled = enabled)
+        FilterChip(effects, { effects = !effects; apply() }, { Text("效果与细节") }, enabled = enabled)
     }
-    if(next!=null) {
-        Text("曝光 ${model.edits.ev.decimals()} → ${next.ev.decimals()} EV")
-        Text("暖冷 ${model.edits.warmth.decimals()} → ${next.warmth.decimals()} · 高光 ${model.edits.highlights.decimals()} → ${next.highlights.decimals()}")
-    }
-    Button(enabled=next!=null&&next!=model.edits&&!model.busy,onClick={
-        if(next!=null) {model.update(next);model.finishEdit()}
-    }){Text("应用可编辑调整")}
+    Text("曝光 ${model.edits.ev.decimals()} EV · 色温 ${model.edits.warmth.decimals()} · 高光 ${model.edits.highlights.decimals()}",
+        style = MaterialTheme.typography.bodySmall)
+    val stats = rememberStats(model.proxy, model.edits)
+    if (stats != null) Histogram(stats)
 }

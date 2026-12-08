@@ -1,46 +1,38 @@
 package studio.qingying.raw
 
-import android.app.ActivityManager
-import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 private val amber = Color(0xFFE6AE65)
-private val canvas = Color(0xFF101010)
 private val panel = Color(0xFF1B1B1D)
 private val colors = darkColorScheme(primary = amber, onPrimary = Color(0xFF211707),
     background = Color(0xFF141415), surface = panel, onSurface = Color(0xFFEDE9E3),
@@ -63,9 +55,6 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun Studio(model: EditorModel) {
-    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.open(uri)
-    }
     val jpegExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) { uri ->
         if (uri != null) model.export(uri, ExportFormat.JPEG)
     }
@@ -75,52 +64,88 @@ private fun Studio(model: EditorModel) {
     val tiffExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/tiff")) { uri ->
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
-    var showExport by remember { mutableStateOf(false) }
-    var original by remember(model.proxy) { mutableStateOf(false) }
+    var showExport by rememberSaveable { mutableStateOf(false) }
+    var rating by rememberSaveable { mutableStateOf(false) }
+    var albums by rememberSaveable { mutableStateOf(false) }
+    var page by rememberSaveable { mutableIntStateOf(1) }
+    var collapsed by rememberSaveable { mutableStateOf(false) }
+    var panelFraction by rememberSaveable { mutableFloatStateOf(.44f) }
+    var sideFraction by rememberSaveable { mutableFloatStateOf(.39f) }
     val frame = model.proxy
+    var original by remember(frame) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val inEditor = frame != null && !model.inLibrary
+    val photo = model.currentPhoto
+    BackHandler(inEditor) { model.showLibrary() }
+
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("清影 Photo Studio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                if (frame != null) Text(model.title, maxLines = 1, style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant)
+        if (!inEditor) {
+            PhotoLibrary(model, Modifier.weight(1f))
+        } else {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = model::showLibrary, contentPadding = PaddingValues(horizontal = 7.dp)) { Text("‹ 图库") }
+                Column(Modifier.weight(1f).padding(horizontal = 3.dp)) {
+                    Text(model.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                    if (model.inputFormat.isNotBlank()) Text(model.inputFormat, maxLines = 1,
+                        style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                }
+                if (photo != null) TextButton(onClick = { rating = true }, contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.semantics { contentDescription = "评分" }) {
+                    Text(if (photo.rating == 0) "☆" else "${photo.rating}★")
+                }
+                TextButton(onClick = { original = !original }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(if (original) "已编辑" else "原图")
+                }
+                Button(onClick = { showExport = true }, enabled = !model.busy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("导出") }
             }
-            TextButton(enabled = !model.busy, onClick = { open.launch(arrayOf("*/*")) }) { Text("打开") }
-            if (frame != null) Button(enabled = !model.busy, onClick = { showExport = true }) { Text("导出") }
-        }
-        HorizontalDivider(color = colors.outline.copy(alpha = .35f))
-        if (frame == null) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    if (model.busy) CircularProgressIndicator(Modifier.size(32.dp))
-                    else {
-                        Text("打开一张照片", style = MaterialTheme.typography.headlineSmall)
-                        Spacer(Modifier.height(8.dp))
-                        Text("支持常见照片与相机 RAW", color = colors.onSurfaceVariant)
-                        Spacer(Modifier.height(24.dp))
-                        Button(onClick = { open.launch(arrayOf("*/*")) }) { Text("选择照片") }
+            HorizontalDivider(color = colors.outline.copy(alpha = .35f))
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val wide = maxWidth >= 440.dp && maxWidth > maxHeight
+                val maxWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+                val maxHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+                val edit = model.previewOverride ?: model.edits
+                fun select(index: Int) {
+                    model.finishEdit()
+                    model.preview(null)
+                    model.photoTool = null
+                    if (index != 8) model.overlayMask = null
+                    page = index
+                }
+                if (wide) {
+                    val width = (maxWidth * sideFraction).coerceIn(210.dp, (maxWidth * .56f).coerceAtLeast(210.dp))
+                    Row(Modifier.fillMaxSize()) {
+                        key(frame) { PhotoViewport(frame, edit, model, original, Modifier.weight(1f).fillMaxHeight()) }
+                        PanelHandle(true, collapsed, onClick = { collapsed = !collapsed }, onDrag = {
+                            collapsed = false
+                            sideFraction = (sideFraction - it / maxWidthPx).coerceIn(.30f, .56f)
+                        })
+                        if (!collapsed) Tools(model, page, ::select, Modifier.width(width).fillMaxHeight())
+                    }
+                } else {
+                    val height = (maxHeight * panelFraction)
+                        .coerceIn(165.dp, (maxHeight - 115.dp).coerceAtLeast(165.dp))
+                    Column(Modifier.fillMaxSize()) {
+                        key(frame) { PhotoViewport(frame, edit, model, original, Modifier.weight(1f).fillMaxWidth()) }
+                        PanelHandle(false, collapsed, onClick = { collapsed = !collapsed }, onDrag = {
+                            collapsed = false
+                            panelFraction = (panelFraction - it / maxHeightPx).coerceIn(.23f, .70f)
+                        })
+                        if (!collapsed) Tools(model, page, ::select, Modifier.fillMaxWidth().height(height))
                     }
                 }
             }
-        } else {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val wide = maxWidth > 650.dp && maxWidth > maxHeight
-                val toolHeight = (maxHeight * .45f).coerceAtMost(310.dp)
-                if (wide) Row(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), model, original, Modifier.weight(1f).fillMaxHeight())
-                    Tools(model, original, { original = !original }, Modifier.width(345.dp).fillMaxHeight())
-                } else Column(Modifier.fillMaxSize()) {
-                    Photo(frame, if (original) Edits() else (model.previewOverride ?: model.edits), model, original, Modifier.weight(1f).fillMaxWidth())
-                    Tools(model, original, { original = !original }, Modifier.fillMaxWidth().height(toolHeight))
-                }
-            }
         }
-        if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (model.status.isNotEmpty()) Text(model.status,
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (model.busy || model.autoAnalyzing) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (model.status.isNotEmpty()) Text(model.status, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+            maxLines = 2, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     }
+    if (inEditor && rating && photo != null) RatingDialog(photo, { model.rate(photo.uri, it) }, { rating = false }, {
+        rating = false; albums = true
+    })
+    if (inEditor && albums && photo != null) AlbumMembershipDialog(model, setOf(photo.uri)) { albums = false }
+
     if (showExport) AlertDialog(
         onDismissRequest = { showExport = false },
         title = { Text("导出照片") },
@@ -160,100 +185,55 @@ private fun Studio(model: EditorModel) {
 }
 
 @Composable
-private fun Photo(frame: Proxy, edits: Edits, model: EditorModel, original: Boolean, modifier: Modifier) {
-    val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val supportsGl = remember(context) {
-        context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion >= 0x30000
+private fun PanelHandle(wide: Boolean, collapsed: Boolean, onClick: () -> Unit, onDrag: (Float) -> Unit) {
+    val size = if (wide) Modifier.width(25.dp).fillMaxHeight() else Modifier.height(27.dp).fillMaxWidth()
+    val mark = if (wide) Modifier.width(4.dp).height(30.dp) else Modifier.width(36.dp).height(4.dp)
+    Box(size.background(panel).semantics { contentDescription = if (collapsed) "展开工具" else "收起或拖动工具" }
+        .draggable(rememberDraggableState(onDrag), if (wide) Orientation.Horizontal else Orientation.Vertical)
+        .clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Box(mark.background(colors.outline, MaterialTheme.shapes.small))
     }
-    var fallback by remember { mutableStateOf(!supportsGl) }
-    val overlay=if(original) -1 else edits.masks.indexOfFirst { it.id==model.overlayMask }
-    val cpu=edits.pro!=Pros() || edits.geometry!=Geometry() || edits.masks.isNotEmpty()
-    Box(modifier.background(canvas)) {
-        if (!fallback && !cpu) {
-            var surface by remember { mutableStateOf<GpuPreview?>(null) }
-            AndroidView(factory = {
-                GpuPreview(it) { fallback = true }.also { view ->
-                    surface = view
-                }
-            }, update = { it.submit(frame, edits) }, modifier = Modifier.fillMaxSize())
-            DisposableEffect(surface, lifecycle) {
-                val view = surface
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) view?.onResume()
-                    if (event == Lifecycle.Event.ON_PAUSE) view?.onPause()
-                }
-                lifecycle.addObserver(observer)
-                onDispose { lifecycle.removeObserver(observer); view?.onPause() }
-            }
-        } else {
-            val drag=model.dragPreview && !original
-            val dragFrame=remember(frame) {frame.reduced(440)}
-            val bitmap by produceState<Bitmap?>(null, frame, edits, overlay, drag) {
-                value = withContext(Dispatchers.Default) {
-                    if (cpu) edits.professionalPreview(if(drag)dragFrame else frame,overlay) else {
-                        val rendered = edits.cpuPreview(frame)
-                        val (w,h) = cropSize(frame.width,frame.height,edits.crop)
-                        Bitmap.createBitmap(rendered, (frame.width-w)/2,(frame.height-h)/2,w,h)
-                    }
-                }
-            }
-            bitmap?.let { Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+}
+
+private val editorTools = listOf(1 to "光线", 2 to "颜色", 6 to "预设", 0 to "自动选项", 5 to "几何",
+    8 to "蒙版", 9 to "修复", 3 to "效果", 4 to "细节", 10 to "风格", 7 to "版本")
+
+@Composable
+private fun EditorToolbar(model: EditorModel, page: Int, select: (Int) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilledTonalButton(enabled = !model.busy && !model.autoAnalyzing, onClick = { model.applyAuto() },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) { Text("自动") }
+            val shortcuts = editorTools.take(3)
+            val visible = if (shortcuts.any { it.first == page }) shortcuts else
+                shortcuts.take(2) + editorTools.first { it.first == page }
+            for ((index, label) in visible) FilterChip(page == index, { select(index) }, label = { Text(label) })
         }
-        val tool=model.photoTool
-        if(!original && tool!=null) {
-            Box(Modifier.fillMaxSize().pointerInput(frame,edits.geometry,edits.crop,tool) {
-                awaitEachGesture {
-                    val down=awaitFirstDown(requireUnconsumed=false)
-                    val bounds=edits.geometry.nativeCrop(frame.width,frame.height,edits.crop)
-                    val rotated=edits.geometry.turns%2==1
-                    val photoW=bounds[if(rotated)3 else 2]
-                    val photoH=bounds[if(rotated)2 else 3]
-                    val scale=minOf(size.width.toFloat()/photoW,size.height.toFloat()/photoH)
-                    val w=photoW*scale; val h=photoH*scale
-                    val left=(size.width-w)*.5f; val top=(size.height-h)*.5f
-                    fun map(p:Offset)=CurvePoint(((p.x-left)/w).coerceIn(0f,1f),((p.y-top)/h).coerceIn(0f,1f))
-                    if(down.position.x !in left..(left+w) || down.position.y !in top..(top+h)) return@awaitEachGesture
-                    val points=mutableListOf(map(down.position))
-                    down.consume()
-                    if(tool==PhotoTool.MaskBrush || tool==PhotoTool.MaskPolygon) {
-                        do {
-                            val moved=awaitPointerEvent().changes.firstOrNull { it.id==down.id } ?: break
-                            if(points.size<4096) points.add(map(moved.position))
-                            moved.consume()
-                        } while(moved.pressed)
-                    }
-                    model.applyPhotoGesture(points)
-                }
-            }) {
-                val hint=model.photoHint
-                if(hint!=null) Text(hint, Modifier.align(Alignment.BottomCenter).padding(8.dp)
-                    .background(panel).padding(horizontal=12.dp,vertical=6.dp),style=MaterialTheme.typography.bodySmall)
+        Box {
+            TextButton(onClick = { menu = true }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("工具 ▾") }
+            DropdownMenu(menu, { menu = false }, Modifier.heightIn(max = 350.dp)) {
+                for ((index, label) in editorTools) DropdownMenuItem(text = { Text(label) },
+                    onClick = { menu = false; select(index) },
+                    trailingIcon = if (index == page) ({ Text("✓") }) else null)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, modifier: Modifier) {
-    var page by remember { mutableIntStateOf(0) }
+private fun Tools(model: EditorModel, page: Int, select: (Int) -> Unit, modifier: Modifier) {
     val e = model.edits
     fun commit(edits: Edits) {
         model.update(edits)
         model.finishEdit()
     }
     Column(modifier.background(panel).padding(horizontal = 14.dp, vertical = 4.dp)) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            listOf(0 to "自动",6 to "预设",1 to "光线",2 to "颜色",3 to "效果",4 to "细节",5 to "几何",8 to "蒙版",9 to "修复",10 to "风格",7 to "版本").forEach { (index,label) ->
-                FilterChip(page == index, { model.finishEdit(); model.preview(null); model.photoTool=null; if(index!=8) model.overlayMask=null; page = index }, label = { Text(label) })
-                Spacer(Modifier.width(6.dp))
-            }
-            Spacer(Modifier.width(8.dp))
-            TextButton(enabled = !model.busy, onClick = compare) { Text(if (original) "显示编辑" else "原图") }
-        }
+        EditorToolbar(model, page, select)
         HorizontalDivider(color = colors.outline.copy(alpha = .35f))
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+        key(page) {
+          Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             when (page) {
                 0 -> SmartPanel(model)
                 6 -> PresetPanel(model)
@@ -262,7 +242,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                 9 -> LocalPanel(model,true)
                 10 -> StylePanel(model)
                 1 -> {
-                    var sub by remember { mutableIntStateOf(0) }
+                    var sub by rememberSaveable { mutableIntStateOf(0) }
                     Options(listOf("基础光线","曲线","高级影调"),sub){sub=it}
                     when(sub) {
                         0 -> {
@@ -277,7 +257,7 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                     }
                 }
                 2 -> {
-                    var sub by remember { mutableIntStateOf(0) }
+                    var sub by rememberSaveable { mutableIntStateOf(0) }
                     Options(listOf("基础颜色","色彩混合","点颜色","色彩分级","黑白混合器"),sub){sub=it}
                     when(sub) {
                         0 -> {
@@ -312,12 +292,15 @@ private fun Tools(model: EditorModel, original: Boolean, compare: () -> Unit, mo
                     Control.Denoise,Control.NoiseDetail,Control.NoiseContrast,Control.ChromaNoise,Control.ChromaDetail,Control.ChromaSmooth))
                 5 -> GeometryPanel(model)
             }
+          }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = model::undo, enabled = model.canUndo && !model.busy) { Text("撤销") }
-            TextButton(onClick = model::redo, enabled = model.canRedo && !model.busy) { Text("重做") }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { commit(Edits()) }, enabled = !model.busy && e != Edits()) { Text("重置") }
+            TextButton(onClick = model::undo, enabled = model.canUndo && !model.busy,
+                modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) { Text("撤销") }
+            TextButton(onClick = model::redo, enabled = model.canRedo && !model.busy,
+                modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) { Text("重做") }
+            TextButton(onClick = { commit(Edits()) }, enabled = !model.busy && e != Edits(),
+                modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) { Text("重置") }
         }
     }
 }
