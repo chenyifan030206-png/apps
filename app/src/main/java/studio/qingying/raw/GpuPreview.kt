@@ -7,6 +7,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -62,22 +63,38 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
     private var width = 0
     private var height = 0
     private var locations = IntArray(11)
+    private var developed = DevelopedLayer()
+    private var original = DevelopedLayer()
+    private val neutralEdits = Array(4) { Edits(crop = it) }
+    private var detailedDisplay = false
+
+    private class DevelopedLayer {
+        var texture = 0
+        var framebuffer = 0
+        var width = 0
+        var height = 0
+        var frame: Proxy? = null
+        var edits: Edits? = null
+    }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         guarded {
             uploaded = null
             submittedEdits = null
-            program = GL.glCreateProgram()
-            val vertex = shader(GL.GL_VERTEX_SHADER, vertexSource)
-            val fragment = shader(GL.GL_FRAGMENT_SHADER, fragmentSource)
-            GL.glAttachShader(program, vertex)
-            GL.glAttachShader(program, fragment)
-            GL.glLinkProgram(program)
-            GL.glDeleteShader(vertex)
-            GL.glDeleteShader(fragment)
+            program = editorTrace("qy.pipeline_create") { link(vertexSource, fragmentSource) }
             val status = IntArray(1)
-            GL.glGetProgramiv(program, GL.GL_LINK_STATUS, status, 0)
-            check(status[0] == GL.GL_TRUE) { GL.glGetProgramInfoLog(program) }
+            val layers = IntArray(2)
+            val framebuffers = IntArray(2)
+            GL.glGenTextures(2, layers, 0)
+            GL.glGenFramebuffers(2, framebuffers, 0)
+            developed = DevelopedLayer().apply {
+                texture = layers[0]
+                framebuffer = framebuffers[0]
+            }
+            original = DevelopedLayer().apply {
+                texture = layers[1]
+                framebuffer = framebuffers[1]
+            }
             locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement",
                 "levels", "zones", "colorAmount").map {
                 GL.glGetUniformLocation(program, it)
@@ -105,9 +122,6 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
         val current = state ?: return
         if (program == 0 || width == 0 || height == 0) return
         guarded {
-            GL.glClearColor(0.063f, 0.063f, 0.063f, 1f)
-            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            GL.glUseProgram(program)
             GL.glActiveTexture(GL.GL_TEXTURE0)
             GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
             val upload = uploaded !== current.frame
@@ -135,37 +149,105 @@ private class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.Re
                 editorCounter("qy.source_texture_height", current.frame.height.toLong())
             }
             val p = current.edits
-            if (submittedEdits != p) {
-                val matrix = NativeRaw.matrix(p.ev, p.warmth, p.tint)
-                for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
-                GL.glUniform3f(locations[3], p.contrast, p.shadows, p.highlights)
-                val pro = p.pro
-                GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
-                GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
-                    pro[Control.ToneLights], pro[Control.ToneHighlights])
-                GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
-                submittedEdits = p
-            }
             val (cw, ch) = cropSize(current.frame.width, current.frame.height, p.crop)
-            GL.glUniform4f(locations[4], ((current.frame.width - cw) / 2).toFloat() / current.frame.width,
-                ((current.frame.height - ch) / 2).toFloat() / current.frame.height,
-                cw.toFloat() / current.frame.width, ch.toFloat() / current.frame.height)
-            GL.glUniform1i(locations[5], 0)
-            GL.glUniform1i(locations[6], if (current.frame.sceneReferred) 1 else 0)
+            // Budget for the full surface, independently of panel and pan.
+            val screenFit = min(width.toFloat() / cw, height.toFloat() / ch)
+            detailedDisplay = current.zoom > if (detailedDisplay) 1.3f else 1.65f
+            val capacity = min(1f, screenFit * if (detailedDisplay) 2f else 1f)
+            val targetWidth = ceil(cw * capacity).toInt().coerceIn(1, cw)
+            val targetHeight = ceil(ch * capacity).toInt().coerceIn(1, ch)
+            val neutral = neutralEdits[p.crop.coerceIn(0, neutralEdits.lastIndex)]
+            prepare(original, current.frame, neutral, cw, ch, targetWidth, targetHeight)
+            val layer = if (p == neutral) original else developed.also {
+                prepare(it, current.frame, p, cw, ch, targetWidth, targetHeight)
+            }
+
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            GL.glClearColor(0.063f, 0.063f, 0.063f, 1f)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
             val region = current.region
             val fit = min(region.width / cw, region.height / ch) * current.zoom
-            GL.glViewport(0, 0, width, height)
-            GL.glUniform4f(locations[7], cw * fit / width, ch * fit / height,
-                2f * (region.centerX + current.panX * region.width) / width - 1f,
-                1f - 2f * (region.centerY + current.panY * region.height) / height)
+            val displayWidth = cw * fit
+            val displayHeight = ch * fit
+            val centerX = region.centerX + current.panX * region.width
+            val centerY = height - region.centerY - current.panY * region.height
             GL.glEnable(GL.GL_SCISSOR_TEST)
             GL.glScissor(region.left.roundToInt(), (height - region.top - region.height).roundToInt(),
                 region.width.roundToInt().coerceAtLeast(1), region.height.roundToInt().coerceAtLeast(1))
-            editorTrace("qy.gpu_submit") { GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4) }
+            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, layer.framebuffer)
+            editorTrace("qy.gpu_submit") {
+                GL.glBlitFramebuffer(0, 0, layer.width, layer.height,
+                    (centerX - displayWidth * .5f).roundToInt(), (centerY - displayHeight * .5f).roundToInt(),
+                    (centerX + displayWidth * .5f).roundToInt(), (centerY + displayHeight * .5f).roundToInt(),
+                    GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR)
+            }
+            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
             GL.glDisable(GL.GL_SCISSOR_TEST)
             check(GL.glGetError() == GL.GL_NO_ERROR) { "OpenGL ES preview failed" }
             if (upload) android.util.Log.i("RawStudio", "GPU preview: ${GL.glGetString(GL.GL_RENDERER)}")
         }
+    }
+
+    private fun prepare(layer: DevelopedLayer, frame: Proxy, edits: Edits, cw: Int, ch: Int,
+                        targetWidth: Int, targetHeight: Int) {
+        if (layer.width != targetWidth || layer.height != targetHeight) {
+            editorTrace("qy.developed_texture_allocate") {
+                GL.glBindTexture(GL.GL_TEXTURE_2D, layer.texture)
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, targetWidth, targetHeight,
+                    0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, null)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, layer.framebuffer)
+                GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, layer.texture, 0)
+                check(GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) == GL.GL_FRAMEBUFFER_COMPLETE)
+            }
+            layer.width = targetWidth
+            layer.height = targetHeight
+            layer.frame = null
+        }
+        if (layer.frame === frame && layer.edits == edits) return
+        editorTrace("qy.gpu_develop") {
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, layer.framebuffer)
+            GL.glUseProgram(program)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
+            if (submittedEdits != edits) {
+                val matrix = NativeRaw.matrix(edits.ev, edits.warmth, edits.tint)
+                for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
+                GL.glUniform3f(locations[3], edits.contrast, edits.shadows, edits.highlights)
+                val pro = edits.pro
+                GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
+                GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
+                    pro[Control.ToneLights], pro[Control.ToneHighlights])
+                GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
+                submittedEdits = edits
+            }
+            GL.glUniform4f(locations[4], ((frame.width - cw) / 2).toFloat() / frame.width,
+                ((frame.height - ch) / 2).toFloat() / frame.height, cw.toFloat() / frame.width, ch.toFloat() / frame.height)
+            GL.glUniform1i(locations[5], 0)
+            GL.glUniform1i(locations[6], if (frame.sceneReferred) 1 else 0)
+            GL.glUniform4f(locations[7], 1f, 1f, 0f, 0f)
+            GL.glViewport(0, 0, targetWidth, targetHeight)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            layer.frame = frame
+            layer.edits = edits
+        }
+    }
+
+    private fun link(vertexCode: String, fragmentCode: String): Int {
+        val shaderProgram = GL.glCreateProgram()
+        val vertex = shader(GL.GL_VERTEX_SHADER, vertexCode)
+        val fragment = shader(GL.GL_FRAGMENT_SHADER, fragmentCode)
+        GL.glAttachShader(shaderProgram, vertex)
+        GL.glAttachShader(shaderProgram, fragment)
+        GL.glLinkProgram(shaderProgram)
+        GL.glDeleteShader(vertex)
+        GL.glDeleteShader(fragment)
+        val status = IntArray(1)
+        GL.glGetProgramiv(shaderProgram, GL.GL_LINK_STATUS, status, 0)
+        check(status[0] == GL.GL_TRUE) { GL.glGetProgramInfoLog(shaderProgram) }
+        return shaderProgram
     }
 
     private inline fun guarded(action: () -> Unit) {
