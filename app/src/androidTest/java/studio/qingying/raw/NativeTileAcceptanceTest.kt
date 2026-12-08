@@ -14,8 +14,11 @@ class NativeTileAcceptanceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test fun jpegRegionMatchesFullSizeDevelopedRoi() {
-        val jpeg = File(context.filesDir, "photo.jpg")
-        compare(jpeg, Edits(ev = .4f, highlights = -.1f), null)
+        val args = InstrumentationRegistry.getArguments()
+        val name = args.getString("qingyingRoiJpeg") ?: "photo.jpg"
+        val jpeg = File(context.filesDir, name)
+        compare(jpeg, Edits(ev = .4f, highlights = -.1f),
+            if (args.getString("qingyingRoiJpeg") != null) 7008 to 4672 else null)
     }
 
     @Test fun rawL0MatchesFullSizeDevelopedRoi() {
