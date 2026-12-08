@@ -3,7 +3,7 @@ package studio.qingying.raw
 import android.app.ActivityManager
 import android.graphics.Bitmap
 import android.os.CancellationSignal
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -22,9 +22,14 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -35,14 +40,17 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.time.TimeSource
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.math.roundToInt
 
 private val photoBackground = Color(0xFF101010)
+private const val compatiblePreviewEdge = 1024
 
 private data class PreviewRequest(val edits: Edits, val overlay: Int, val interactive: Boolean) {
     fun accepts(other: PreviewRequest): Boolean = this == other ||
@@ -56,8 +64,7 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     return produceState<Bitmap?>(null, frame, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val proxies = mutableMapOf<Int, Proxy>()
-            var edge = 352
+            val edge = minOf(compatiblePreviewEdge, maxOf(frame.width, frame.height))
             var active: Pair<PreviewRequest, CancellationSignal>? = null
             snapshotFlow { latest.value }.onEach { next ->
                 active?.let { (running, signal) ->
@@ -67,12 +74,13 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                 if (requested == null) return@collect
                 val signal = CancellationSignal()
                 active = requested to signal
-                val start = TimeSource.Monotonic.markNow()
+                editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
                 val bitmap = try {
                     coroutineScope {
                         val job = async(Dispatchers.Default) {
-                            val input = if (requested.interactive) proxies.getOrPut(edge) { frame.reduced(edge) } else frame
-                            requested.edits.renderPreview(input, requested.overlay, signal)
+                            editorCounter("qy.preview_source_width", frame.width.toLong())
+                            editorCounter("qy.preview_source_height", frame.height.toLong())
+                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, requested.overlay, signal, edge) }
                         }
                         try {
                             job.await()
@@ -83,20 +91,26 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                 } finally {
                     active = null
                 } ?: return@collect
-                val elapsed = start.elapsedNow()
-                if (requested.interactive) {
-                    if (elapsed > 40.milliseconds) edge = 256
-                    else if (elapsed < 14.milliseconds) edge = 352
-                }
                 // Keep motion visible while dragging and discard results for an outdated view.
-                if (latest.value?.accepts(requested) == true) value = bitmap else bitmap.recycle()
+                if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
             }
         }
     }
 }
 
+internal class PhotoNavigation {
+    var zoom by mutableFloatStateOf(1f)
+    var pan by mutableStateOf(Offset.Zero)
+
+    fun fit() {
+        zoom = 1f
+        pan = Offset.Zero
+    }
+}
+
 @Composable
-internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, modifier: Modifier) {
+internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, modifier: Modifier,
+                           displayRegion: (IntSize) -> CanvasRegion, onCanvasTap: () -> Unit) {
     val edits = model.previewOverride ?: model.edits
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -105,28 +119,46 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
     }
     var fallback by remember { mutableStateOf(!supportsGl) }
     var holding by remember(frame) { mutableStateOf(false) }
-    var zoom by remember(frame, edits.crop, edits.geometry) { mutableFloatStateOf(1f) }
-    var pan by remember(frame, edits.crop, edits.geometry) { mutableStateOf(Offset.Zero) }
+    val navigation = model.navigation
+    val currentRegion by rememberUpdatedState(displayRegion)
+    val canvasTap by rememberUpdatedState(onCanvasTap)
+    val gestures = rememberCoroutineScope()
+    var surfaceSize by remember { mutableStateOf(IntSize(1, 1)) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) holding = false }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val before = original || holding
     val overlay = edits.masks.indexOfFirst { it.id == model.overlayMask }
-    val professional = edits.pro != Pros() || edits.geometry != Geometry() || edits.masks.isNotEmpty()
-    val displayOnGpu = !fallback && !professional
+    val displayOnGpu = !fallback && edits.canUseGpuPreview()
+    var lastGpuEdits by remember(frame) { mutableStateOf(Edits(crop = edits.crop)) }
+    SideEffect { if (displayOnGpu) lastGpuEdits = edits }
     val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, overlay, model.dragPreview))
-    val neutral by produceState<Bitmap?>(null, frame) {
-        value = withContext(Dispatchers.Default) { Edits().professionalPreview(frame) }
+    val neutral by produceState<Bitmap?>(null, frame, displayOnGpu, edits.crop, edits.geometry) {
+        if (displayOnGpu) value = null
+        else value = withContext(Dispatchers.Default) {
+            Edits(crop = edits.crop, geometry = edits.geometry).renderPreview(frame, -1, null, compatiblePreviewEdge)
+        }
     }
-    val tool = model.photoTool.takeUnless { original || model.busy }
+    val tool = model.photoTool.takeUnless { original || model.busy || model.panelDragging }
     val canNavigate by rememberUpdatedState(!model.busy && !original)
     val bounds = remember(frame, edits.geometry, edits.crop) {
         val crop = edits.geometry.nativeCrop(frame.width, frame.height, edits.crop)
         if (edits.geometry.turns % 2 == 1) crop[3] to crop[2] else crop[2] to crop[3]
     }
-    Box(modifier.background(photoBackground).clipToBounds()) {
-        if (displayOnGpu) {
+    Box(modifier.background(photoBackground).clipToBounds().onSizeChanged { surfaceSize = it }) {
+        if (!fallback) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
                 GpuPreview(it) { fallback = true }.also { view -> surface = view }
-            }, update = { it.submit(frame, edits, zoom, pan.x, pan.y) }, modifier = Modifier.fillMaxSize())
+            }, update = {
+                val window = currentRegion(surfaceSize)
+                editorTrace("qy.viewport_update") {
+                    it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop)
+                    else if (displayOnGpu) edits else lastGpuEdits, navigation.zoom, navigation.pan.x, navigation.pan.y, window)
+                }
+            }, modifier = Modifier.fillMaxSize())
             DisposableEffect(surface, lifecycle) {
                 val view = surface
                 val observer = LifecycleEventObserver { _, event ->
@@ -137,38 +169,47 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 onDispose { lifecycle.removeObserver(observer); view?.onPause() }
             }
         }
-        if (!displayOnGpu || before) Box(Modifier.fillMaxSize().graphicsLayer {
-            scaleX = zoom
-            scaleY = zoom
-            translationX = pan.x
-            translationY = pan.y
-        }) {
-            if (!displayOnGpu) (bitmap ?: neutral)?.let {
-                Image(it.asImageBitmap(), "照片预览", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            }
-            if (before) neutral?.let {
-                Image(it.asImageBitmap(), "修改前的照片", Modifier.fillMaxSize().background(photoBackground), contentScale = ContentScale.Fit)
+        if (!displayOnGpu) {
+            val visible = if (before) neutral else bitmap
+            val image = remember(visible) { visible?.asImageBitmap() }
+            if (image != null) Canvas(Modifier.fillMaxSize().semantics {
+                contentDescription = if (before) "修改前的照片" else "照片预览"
+            }) {
+                val region = currentRegion(IntSize(size.width.roundToInt(), size.height.roundToInt()))
+                val fit = minOf(region.width / image.width, region.height / image.height) * navigation.zoom
+                val width = (fit * image.width).roundToInt().coerceAtLeast(1)
+                val height = (fit * image.height).roundToInt().coerceAtLeast(1)
+                val x = region.centerX + navigation.pan.x * region.width - width * .5f
+                val y = region.centerY + navigation.pan.y * region.height - height * .5f
+                clipRect(region.left, region.top, region.left + region.width, region.top + region.height) {
+                    drawImage(image, dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
+                        dstSize = IntSize(width, height), filterQuality = FilterQuality.Medium)
+                }
             }
         }
 
         Box(Modifier.fillMaxSize().pointerInput(frame, bounds, tool) {
             var lastTap = 0L
             var lastPosition = Offset.Zero
+            var tap: Job? = null
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val center = Offset(size.width * .5f, size.height * .5f)
-                val fit = minOf(size.width.toFloat() / bounds.first, size.height.toFloat() / bounds.second)
+                if (model.panelDragging) return@awaitEachGesture
+                val region = currentRegion(size)
+                val center = Offset(region.centerX, region.centerY)
+                val fit = minOf(region.width / bounds.first, region.height / bounds.second)
+                fun pan() = Offset(navigation.pan.x * region.width, navigation.pan.y * region.height)
                 val width = bounds.first * fit
                 val height = bounds.second * fit
-                fun untransform(p: Offset) = center + (p - center - pan) / zoom
+                fun untransform(p: Offset) = center + (p - center - pan()) / navigation.zoom
                 fun inPhoto(p: Offset): Boolean {
                     val local = untransform(p) - center
                     return abs(local.x) <= width * .5f && abs(local.y) <= height * .5f
                 }
                 fun clampPan(value: Offset, factor: Float): Offset {
-                    val x = ((width * factor - size.width) * .5f).coerceAtLeast(0f)
-                    val y = ((height * factor - size.height) * .5f).coerceAtLeast(0f)
-                    return Offset(value.x.coerceIn(-x, x), value.y.coerceIn(-y, y))
+                    val x = ((width * factor - region.width) * .5f).coerceAtLeast(0f)
+                    val y = ((height * factor - region.height) * .5f).coerceAtLeast(0f)
+                    return Offset(value.x.coerceIn(-x, x) / region.width, value.y.coerceIn(-y, y) / region.height)
                 }
                 if (tool != null) {
                     if (!inPhoto(down.position)) return@awaitEachGesture
@@ -204,6 +245,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 }
                 if (completedBeforeHold == null) {
                     if (inImage) {
+                        tap?.cancel()
                         holding = true
                         lastTap = 0L
                         try {
@@ -217,32 +259,36 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 if (!pointer.pressed && (pointer.position - down.position).getDistance() <= viewConfiguration.touchSlop) {
                     if (inImage && lastTap > 0L && pointer.uptimeMillis - lastTap <= viewConfiguration.doubleTapTimeoutMillis &&
                         (pointer.position - lastPosition).getDistance() < viewConfiguration.touchSlop * 3f) {
-                        val next = if (zoom > 1f) 1f else 2.5f
-                        val anchor = pointer.position - center
-                        pan = clampPan(anchor + (pan - anchor) * (next / zoom), next)
-                        zoom = next
+                        tap?.cancel()
+                        navigation.fit()
                         lastTap = 0L
                     } else {
                         lastTap = if (inImage) pointer.uptimeMillis else 0L
                         lastPosition = pointer.position
+                        if (inImage) {
+                            tap?.cancel()
+                            val timeout = viewConfiguration.doubleTapTimeoutMillis
+                            tap = gestures.launch { delay(timeout); canvasTap() }
+                        }
                     }
                     return@awaitEachGesture
                 }
                 lastTap = 0L
-                var transformed = zoom > 1f
+                tap?.cancel()
+                var transformed = navigation.zoom > 1f
                 var end = pointer.position
                 while (event.changes.any { it.pressed }) {
                     if (event.changes.count { it.pressed } >= 2) {
                         transformed = true
                         val centroid = event.calculateCentroid(useCurrent = false)
                         if (centroid != Offset.Unspecified) {
-                            val next = (zoom * event.calculateZoom()).coerceIn(1f, 5f)
+                            val next = (navigation.zoom * event.calculateZoom()).coerceIn(1f, 5f)
                             val anchor = centroid - center
-                            pan = clampPan(anchor + (pan - anchor) * (next / zoom) + event.calculatePan(), next)
-                            zoom = next
+                            navigation.pan = clampPan(anchor + (pan() - anchor) * (next / navigation.zoom) + event.calculatePan(), next)
+                            navigation.zoom = next
                         }
-                    } else if (zoom > 1f) {
-                        pan = clampPan(pan + event.calculatePan(), zoom)
+                    } else if (navigation.zoom > 1f) {
+                        navigation.pan = clampPan(pan() + event.calculatePan(), navigation.zoom)
                     }
                     event.changes.forEach { it.consume() }
                     event = awaitPointerEvent()
@@ -255,9 +301,13 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 }
             }
         })
-        if (zoom > 1f && !before && tool == null) {
+        if (!displayOnGpu && !before && tool == null) {
+            Text("兼容预览", Modifier.align(Alignment.TopEnd).padding(7.dp),
+                color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall)
+        }
+        if (navigation.zoom > 1f && !before && tool == null) {
             Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp), shape = MaterialTheme.shapes.small) {
-                TextButton(onClick = { zoom = 1f; pan = Offset.Zero }) { Text("适合屏幕") }
+                TextButton(onClick = navigation::fit) { Text("适合屏幕") }
             }
         }
         if (before) {

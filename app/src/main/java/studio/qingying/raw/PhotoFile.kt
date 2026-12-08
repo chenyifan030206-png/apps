@@ -17,17 +17,36 @@ internal enum class ExportFormat(val title: String, val mimeType: String, val ex
 internal enum class ExportSpace(val title:String) { SRGB("sRGB"), P3("Display P3"), Adobe("Adobe RGB") }
 
 internal class PhotoFile private constructor(val file: File, private val kind: Int, val format: String) {
-    fun preview(): Proxy = when (kind) {
-        RAW -> NativeRaw.decode(file.absolutePath)
-        ANDROID -> withBitmap(PROXY_EDGE) { NativeRaw.rasterPreview(it) }
-        else -> NativeRaw.filePreview(file.absolutePath, kind)
+    fun preview(edge: Int = PROXY_EDGE): Proxy = when (kind) {
+        RAW -> NativeRaw.decode(file.absolutePath, edge)
+        ANDROID -> withBitmap(edge) { NativeRaw.rasterPreview(it, edge) }
+        else -> NativeRaw.filePreview(file.absolutePath, kind, edge)
     }
 
-    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int, space: ExportSpace = ExportSpace.SRGB): IntArray {
+    val metadata: ShotMetadata by lazy { ShotMetadata.read(file) }
+
+    fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,
+               space: ExportSpace = ExportSpace.SRGB, watermark: WatermarkSpec? = null,
+               logo: Bitmap? = null, editorProxy: Proxy? = null): IntArray {
+        val layer = watermark?.takeIf { it.enabled }?.let { spec ->
+            val proxy = editorProxy ?: preview(720)
+            val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
+            val portraitTurn = (edits.geometry.turns and 1) == 1
+            val width = crop[if (portraitTurn) 3 else 2]
+            val height = crop[if (portraitTurn) 2 else 3]
+            WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
+        }
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
-            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(), space.ordinal)
-        return if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+            edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(),
+            space.ordinal, layer?.stamp, layer?.packet())
+        return try {
+            val size = if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+            if (watermark?.keepExif == true && format != ExportFormat.TIFF) copyOutputExif(file, output, size)
+            size
+        } finally {
+            layer?.stamp?.recycle()
+        }
     }
 
     private inline fun <T> withBitmap(maxEdge: Int?, work: (Bitmap) -> T): T {

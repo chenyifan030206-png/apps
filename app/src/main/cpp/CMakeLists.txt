@@ -41,4 +41,4 @@ target_compile_features(qingying PRIVATE cxx_std_17)
 target_compile_options(qingying PRIVATE -O2 -Wall -Wextra -fvisibility=hidden)
 target_include_directories(qingying PRIVATE "${jpeg}/src" "${jpeg_build}" "${RAW_DEPENDENCIES}/stb"
     "${RAW_DEPENDENCIES}/openjpeg/src/lib/openjp2" "${CMAKE_CURRENT_BINARY_DIR}/openjpeg/src/lib/openjp2")
-target_link_libraries(qingying PRIVATE raw tiff_static jpeg_static png_static lcms2 openjp2 jxl_dec jnigraphics z)
+target_link_libraries(qingying PRIVATE raw tiff_static jpeg_static png_static lcms2 openjp2 jxl_dec jnigraphics z android)

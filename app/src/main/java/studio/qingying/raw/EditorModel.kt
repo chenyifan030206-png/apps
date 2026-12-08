@@ -1,12 +1,14 @@
 package studio.qingying.raw
 
 import android.app.Application
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.provider.DocumentsContract
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.SystemClock
 import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -18,9 +20,8 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONArray
@@ -77,16 +78,16 @@ data class Edits(
 
 internal object NativeRaw {
     init { System.loadLibrary("qingying") }
-    external fun decode(path: String): Proxy
+    external fun decode(path: String, edge: Int = 1400): Proxy
     external fun isRaw(path: String): Boolean
-    external fun rasterPreview(bitmap: Bitmap): Proxy
-    external fun filePreview(path: String, kind: Int): Proxy
+    external fun rasterPreview(bitmap: Bitmap, edge: Int = 1400): Proxy
+    external fun filePreview(path: String, kind: Int, edge: Int = 1400): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?): IntArray?
+                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int): IntArray?
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -96,6 +97,7 @@ internal object NativeRaw {
 internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val resolver = app.contentResolver
     private val store = app.getSharedPreferences("raw_projects", Context.MODE_PRIVATE)
+    private val editSaver = ProjectEditSaver(store)
     private val cache = app.cacheDir
     private var input: PhotoFile? = null
     private var source: Uri? = null
@@ -103,6 +105,42 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
     private val thumbnailDir = File(cache, "photo_library").apply { mkdirs() }
+    private val watermarkOverrides = mutableMapOf<String, Pair<String, String>>()
+    var watermark by mutableStateOf(WatermarkSpec.read(store.getString("watermark-preset", null)))
+        private set
+
+    fun applyWatermark(value: WatermarkSpec) {
+        watermark = value
+        source?.let { watermarkOverrides[it.toString()] = value.cameraOverride to value.settingsOverride }
+        store.edit().putString("watermark-preset", value.encode()).apply()
+    }
+
+    suspend fun watermarkMetadata(): ShotMetadata {
+        val file = input
+        return withContext(Dispatchers.IO) { file?.metadata ?: ShotMetadata() }
+    }
+
+    suspend fun importWatermarkLogo(uri: Uri): String = withContext(Dispatchers.IO) {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
+            require(info.mimeType == "image/png") { "请选择透明 PNG" }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val scale = minOf(1f, 1024f / maxOf(info.size.width, info.size.height))
+            if (scale < 1f) decoder.setTargetSize(
+                (info.size.width * scale).toInt().coerceAtLeast(1),
+                (info.size.height * scale).toInt().coerceAtLeast(1))
+        }
+        val target = File(getApplication<Application>().filesDir, "watermark-logo-${UUID.randomUUID()}.png")
+        try {
+            target.outputStream().use { if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) throw IOException("图形不可保存") }
+            target.absolutePath
+        } catch (error: Exception) {
+            target.delete()
+            throw error
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     var catalog by mutableStateOf(runCatching {
         PhotoCatalog.decode(store.getString("library-v1", "").orEmpty())
     }.getOrDefault(PhotoCatalog()))
@@ -133,11 +171,26 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     private val undoStack = ArrayDeque<Edits>()
     private val redoStack = ArrayDeque<Edits>()
     private var gestureStart: Edits? = null
-    private var autosave: Job? = null
-    private var lastAdjustmentMs = 0L
+    private var revision = 0L
     private var savedProject: Pair<String, Edits>? = null
     var dragPreview by mutableStateOf(false)
         private set
+    val navigation = PhotoNavigation()
+    var panelDragging by mutableStateOf(false)
+    var recentTool by mutableIntStateOf(store.getInt("editor-tool", 1))
+        private set
+
+    fun selectTool(page: Int) {
+        finishEdit()
+        preview(null)
+        photoTool = null
+        if (page != 8) overlayMask = null
+        if (recentTool != page) {
+            recentTool = page
+            store.edit().putInt("editor-tool", page).apply()
+        }
+    }
+
     var selectedMask by mutableStateOf<String?>(null)
     var overlayMask by mutableStateOf<String?>(null)
     var photoTool by mutableStateOf<PhotoTool?>(null)
@@ -268,9 +321,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                             val (name, file) = stagePhoto(uri)
                             try {
                                 val photo = PhotoFile.identify(file, name)
-                                val modified = store.getString(uri.toString(), null)?.let {
-                                    runCatching { Edits.read(it) != Edits() }.getOrDefault(false)
-                                } ?: false
+                                val modified = (editSaver.get(uri.toString()) ?: Edits()) != Edits()
                                 LibraryPhoto(uri.toString(), name, photo.format, edited = modified)
                             } finally {
                                 file.delete()
@@ -291,7 +342,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun thumbnail(photo: LibraryPhoto): Bitmap? = withContext(thumbnailDispatcher) {
-        val saved = store.getString(photo.uri, null)
+        val saved = editSaver.get(photo.uri)?.json()?.toString()
         val hash = MessageDigest.getInstance("SHA-256").digest((photo.uri + "\n" + saved.orEmpty()).toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         val file = File(thumbnailDir, "$hash.png")
@@ -374,7 +425,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     staged=file
                     val start = System.nanoTime()
                     val photo = PhotoFile.identify(file, name)
-                    val frame = photo.preview()
+                    val app = getApplication<Application>()
+                    val display = app.resources.displayMetrics
+                    val memoryClass = app.getSystemService(ActivityManager::class.java).memoryClass
+                    val edge = maxOf(display.widthPixels, display.heightPixels).coerceIn(480, if (memoryClass >= 192) 2048 else 1400)
+                    val frame = editorTrace("qy.stage_decode") { photo.preview(edge) }
                     android.util.Log.i("RawStudio", "${photo.format} proxy ${frame.width}x${frame.height} in ${(System.nanoTime() - start) / 1_000_000} ms")
                     Triple(name, photo, frame)
                 }
@@ -385,8 +440,10 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 inputFormat = loaded.second.format
                 staged = null
                 title = loaded.first
-                edits = store.getString(uri.toString(), null)
-                    ?.let { runCatching { Edits.read(it) }.getOrNull() } ?: Edits()
+                edits = editSaver.get(uri.toString()) ?: Edits()
+                val overrides = watermarkOverrides[uri.toString()]
+                watermark = watermark.copy(enabled = false, cameraOverride = overrides?.first.orEmpty(),
+                    settingsOverride = overrides?.second.orEmpty())
                 versions = readVersions(uri)
                 selectedMask = null
                 overlayMask = null
@@ -396,6 +453,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 undoStack.clear()
                 redoStack.clear()
                 refreshHistory()
+                navigation.fit()
                 proxy = loaded.third
                 autoFrame = null
                 autoStats = null
@@ -484,7 +542,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                         val result=runCatching {
                             resolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             val (_,frame)=readTransient(uri)
-                            val existing=store.getString(uri.toString(),null)?.let {Edits.read(it)} ?: Edits()
+                            val existing=editSaver.get(uri.toString()) ?: Edits()
                             val estimate=PhotoStyle.match(existing,PhotoStyle.inspect(frame,existing),target,amount,skin,structure,light,color)
                             uri to estimate
                         }
@@ -492,13 +550,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                         result
                     }
                 }
-                val stored=store.edit()
                 var matched=0
                 for(result in results) result.getOrNull()?.let { (uri,edit) ->
-                    stored.putString(uri.toString(),edit.json().toString())
+                    editSaver.enqueue(uri.toString(), edit, markRecent = false)
                     matched++
                 }
-                stored.apply()
                 status="匹配完成 · ${matched}/${targets.size}"
             } catch(e:CancellationException){throw e} catch(e:Exception){status="无法匹配组图 · ${e.localizedMessage}"}
             finally {busy=false}
@@ -687,28 +743,19 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         if (gestureStart == null) gestureStart = edits
         dragPreview=true
         edits = value
-        scheduleAutosave()
+        editorTrace("qy.slider_update") { editorCounter("qy.state_revision", ++revision) }
     }
 
-    private fun scheduleAutosave() {
-        val quietMs = 350L
-        lastAdjustmentMs = SystemClock.uptimeMillis()
-        if (autosave?.isActive == true) return
-        autosave = viewModelScope.launch {
-            var remaining = quietMs
-            do {
-                delay(remaining)
-                remaining = quietMs - (SystemClock.uptimeMillis() - lastAdjustmentMs)
-            } while (remaining > 0L)
-            saveEdits(edits)
-        }
+    fun cancelEdit() {
+        gestureStart?.let { edits = it }
+        gestureStart = null
+        dragPreview = false
+        editorCounter("qy.state_revision", ++revision)
     }
 
     fun finishEdit() {
-        autosave?.cancel()
-        autosave = null
         gestureStart?.let {
-            saveEdits(edits)
+            editorTrace("qy.history_commit") { saveEdits(edits) }
             if (it != edits) {
                 if (undoStack.size == 64) undoStack.removeFirst()
                 undoStack.addLast(it)
@@ -750,6 +797,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val p = edits
         val exportQuality = quality
         val space = exportSpace
+        val mark = watermark
+        val editorProxy = proxy
         busy = true
         status = "正在渲染并导出照片…"
         viewModelScope.launch {
@@ -758,7 +807,9 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     val temp = File.createTempFile("rawstudio-", ".${format.extension}", cache)
                     try {
                         val start = System.nanoTime()
-                        val size = file.export(temp, p, format, exportQuality, space)
+                        val logo = if (mark.enabled) readLogo(mark.logo) else null
+                        val size = try { file.export(temp, p, format, exportQuality, space, mark, logo, editorProxy) }
+                        finally { logo?.recycle() }
                         val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
                         stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
                         android.util.Log.i("RawStudio", "${format.title} ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
@@ -775,6 +826,66 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 busy = false
             }
+        }
+    }
+
+    fun exportWatermarkedBatch(selection: List<String>, directory: Uri) {
+        if (busy || selection.isEmpty()) return
+        finishEdit()
+        val mark = watermark.copy(enabled = true)
+        val overrides = watermarkOverrides.toMap()
+        val format = exportFormat
+        val compression = quality
+        val space = exportSpace
+        busy = true
+        status = "正在批量导出 ${selection.size} 张照片…"
+        viewModelScope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val parent = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory))
+                    val logo = readLogo(mark.logo)
+                    try {
+                        var saved = 0
+                        for (id in selection) {
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                            try {
+                                val (name, original) = stagePhoto(Uri.parse(id))
+                                try {
+                                    val file = PhotoFile.identify(original, name)
+                                    val edits = editSaver.get(id) ?: Edits()
+                                    val values = overrides[id]
+                                    val spec = mark.copy(cameraOverride = values?.first.orEmpty(), settingsOverride = values?.second.orEmpty())
+                                    val temp = File.createTempFile("watermark-", ".${format.extension}", cache)
+                                    try {
+                                        file.export(temp, edits, format, compression, space, spec, logo)
+                                        val label = name.substringBeforeLast('.') + "-清影." + format.extension
+                                        val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
+                                            ?: throw IOException("无法创建目标照片")
+                                        try {
+                                            val stream = resolver.openOutputStream(output, "w") ?: throw IOException("目标不可写")
+                                            stream.use { sink -> temp.inputStream().use { it.copyTo(sink) } }
+                                            saved++
+                                        } catch (error: Exception) {
+                                            runCatching { DocumentsContract.deleteDocument(resolver, output) }
+                                            throw error
+                                        }
+                                    } finally { temp.delete() }
+                                } finally { original.delete() }
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                android.util.Log.w("RawStudio", "批量导出单张失败", error)
+                            }
+                        }
+                        saved
+                    } finally { logo?.recycle() }
+                }
+                status = "批量导出完成 · 已保存 $count/${selection.size}"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                status = "批量导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+            } finally { busy = false }
         }
     }
 
@@ -886,8 +997,13 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         val uri = source?.toString() ?: return
         val project = uri to value
         if (savedProject == project) return
-        store.edit().putString("last", uri).putString(uri, value.json().toString()).apply()
+        editSaver.enqueue(uri, value, markRecent = true)
         savedProject = project
+    }
+
+    override fun onCleared() {
+        editSaver.close()
+        super.onCleared()
     }
 
     private fun refreshHistory() {
@@ -904,9 +1020,9 @@ internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
 internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap =
     checkNotNull(renderPreview(proxy, overlay, null))
 
-internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?): Bitmap? {
+internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal) ?: return null
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal, edge) ?: return null
     return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 

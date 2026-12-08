@@ -161,8 +161,72 @@ inline void jpeg_failure(j_common_ptr c) {
     longjmp(reinterpret_cast<JpegError*>(c->err)->jump, 1);
 }
 
-template<class Frame>
-bool write_jpeg(const OutputImage<Frame>& image, FILE* file, int quality) {
+struct WatermarkInput {
+    const BitmapFrame& stamp;
+    const std::vector<float>& layout;
+};
+
+template<class Image>
+class WatermarkedImage {
+    const Image& base_;
+    const BitmapFrame& stamp_;
+    const int border_, footer_;
+    const Rgb background_;
+    const float left_, top_, width_, height_;
+
+    static Rgb stamp_rgb(const Rgb& working, int space) {
+        static const Matrix to_srgb = multiply(xyz_to_srgb, rec2020_to_xyz);
+        return export_gamut(multiply(to_srgb, working), space);
+    }
+
+    static Pixel over(Pixel foreground, Pixel background) {
+        const float contribution = background.alpha * (1.f - foreground.alpha);
+        const float total = foreground.alpha + contribution;
+        if (total <= 0.f) return {{}, 0.f};
+        for (int i = 0; i < 3; ++i)
+            foreground.rgb[i] = (foreground.rgb[i] * foreground.alpha + background.rgb[i] * contribution) / total;
+        foreground.alpha = total;
+        return foreground;
+    }
+
+public:
+    const Crop crop;
+    const bool alpha;
+    const int destination;
+
+    WatermarkedImage(const Image& image, const WatermarkInput& mark)
+        : base_(image), stamp_(mark.stamp),
+          border_(std::lround(mark.layout[0] * std::min(image.crop.w, image.crop.h))),
+          footer_(std::lround(mark.layout[1] * std::min(image.crop.w, image.crop.h))),
+          background_(export_gamut({decode_srgb(mark.layout[2]), decode_srgb(mark.layout[3]),
+                                   decode_srgb(mark.layout[4])}, image.destination)),
+          left_(mark.layout[5]), top_(mark.layout[6]), width_(mark.layout[7]), height_(mark.layout[8]),
+          crop{0, 0, image.crop.w + 2 * border_, image.crop.h + 2 * border_ + footer_},
+          alpha(image.alpha && border_ == 0 && footer_ == 0), destination(image.destination) {}
+
+    Pixel pixel(int x, int y) const {
+        Pixel value{background_, 1.f};
+        const int bx = x - border_, by = y - border_;
+        if (bx >= 0 && bx < base_.crop.w && by >= 0 && by < base_.crop.h) {
+            const Pixel source = base_.pixel(bx, by);
+            value = !alpha && source.alpha < 1.f ? over(source, value) : source;
+        }
+        const float u = ((x + .5f) / crop.w - left_) / width_;
+        const float v = ((y + .5f) / crop.h - top_) / height_;
+        if (u >= 0.f && u < 1.f && v >= 0.f && v < 1.f) {
+            Pixel stamp = stamp_.pixel(std::min(stamp_.width - 1, int(u * stamp_.width)),
+                                       std::min(stamp_.height - 1, int(v * stamp_.height)));
+            if (stamp.alpha > 0.f) {
+                stamp.rgb = stamp_rgb(stamp.rgb, destination);
+                value = over(stamp, value);
+            }
+        }
+        return value;
+    }
+};
+
+template<class Image>
+bool write_jpeg(const Image& image, FILE* file, int quality) {
     const auto& crop = image.crop;
     std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
     const auto& profile = output_profile(image.destination);
@@ -198,8 +262,8 @@ bool write_jpeg(const OutputImage<Frame>& image, FILE* file, int quality) {
     return !std::ferror(file);
 }
 
-template<class Frame>
-bool write_png(const OutputImage<Frame>& image, FILE* file) {
+template<class Image>
+bool write_png(const Image& image, FILE* file) {
     const auto& crop = image.crop;
     const int channels = image.alpha ? 4 : 3;
     std::vector<uint8_t> row(size_t(crop.w) * channels);
@@ -233,8 +297,8 @@ bool write_png(const OutputImage<Frame>& image, FILE* file) {
     return !std::ferror(file);
 }
 
-template<class Frame>
-bool write_tiff(const OutputImage<Frame>& image, const char* path) {
+template<class Image>
+bool write_tiff(const Image& image, const char* path) {
     const auto file = open_tiff(path, "w");
     if (!file) return false;
     auto* tiff = file.get();

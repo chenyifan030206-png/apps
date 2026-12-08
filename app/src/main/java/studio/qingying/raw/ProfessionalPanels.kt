@@ -23,6 +23,7 @@ import kotlin.math.hypot
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -45,11 +46,16 @@ internal fun ControlList(model: EditorModel, controls: List<Control>) {
 
 @Composable
 internal fun rememberStats(frame: Proxy?, edits: Edits): PhotoStats? {
-    return produceState<PhotoStats?>(null, frame, edits) {
-        if (frame != null) {
-            delay(120)
-            value = withContext(Dispatchers.Default) { SmartAdjustEngine.analyze(frame,edits) }
-        } else value = null
+    val latest = rememberUpdatedState(edits)
+    return produceState<PhotoStats?>(null, frame) {
+        if (frame == null) {
+            value = null
+        } else {
+            snapshotFlow { latest.value }.conflate().collect { current ->
+                value = withContext(Dispatchers.Default) { editorTrace("qy.histogram_update") { SmartAdjustEngine.analyze(frame, current) } }
+                delay(125)
+            }
+        }
     }.value
 }
 
