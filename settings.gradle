@@ -7,3 +7,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "QingYingRawStudio"
 include(":app")
+
+include(":benchmark")

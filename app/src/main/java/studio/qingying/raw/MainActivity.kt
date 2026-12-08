@@ -68,6 +68,7 @@ private fun Studio(model: EditorModel) {
     val tiffExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/tiff")) { uri ->
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
+    var showBuildInfo by rememberSaveable { mutableStateOf(false) }
     var showExport by rememberSaveable { mutableStateOf(false) }
     var showWatermark by rememberSaveable { mutableStateOf(false) }
     var watermarkFromExport by rememberSaveable { mutableStateOf(false) }
@@ -142,6 +143,7 @@ private fun Studio(model: EditorModel) {
                             watermarkFromExport = false
                             showWatermark = true
                         })
+                        DropdownMenuItem(text = { Text("构建信息") }, onClick = { more = false; showBuildInfo = true })
                         DropdownMenuItem(text = { Text("自动选项") }, onClick = { more = false; select(0) })
                         DropdownMenuItem(text = { Text("修复") }, onClick = { more = false; select(9) })
                         DropdownMenuItem(text = { Text("风格") }, onClick = { more = false; select(10) })
@@ -164,6 +166,15 @@ private fun Studio(model: EditorModel) {
         if (!inEditor && model.status.isNotEmpty()) Text(model.status, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
             maxLines = 2, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     }
+    if (showBuildInfo) AlertDialog(
+        onDismissRequest = { showBuildInfo = false },
+        title = { Text("构建信息") },
+        text = {
+            Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n" +
+                "${BuildConfig.BUILD_TYPE} · ${android.os.Build.SUPPORTED_ABIS.first()}\n${BuildConfig.SOURCE_SHA}")
+        },
+        confirmButton = { TextButton(onClick = { showBuildInfo = false }) { Text("关闭") } }
+    )
     if (inEditor && rating && photo != null) RatingDialog(photo, { model.rate(photo.uri, it) }, { rating = false }, {
         rating = false; albums = true
     })
