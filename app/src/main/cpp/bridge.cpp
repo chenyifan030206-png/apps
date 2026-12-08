@@ -332,7 +332,7 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
         jint width, jint height, jboolean scene_referred, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal, jint edge) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal, jint edge, jboolean overlay_only) {
     return guarded<jintArray>(env,[&]() -> jintArray {
         const auto is_cancelled = signal ? env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z") : nullptr;
         const auto cancelled = [&] { return is_cancelled && env->CallBooleanMethod(signal, is_cancelled); };
@@ -342,7 +342,7 @@ Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jflo
         if (frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
             throw std::runtime_error("预览输入尺寸无效");
         Parameters edits{ev,warmth,tint,contrast,shadows,highlights,crop,copy_floats(env,pro)};
-        const NativeTrace trace("qy.stage_compute");
+        const NativeTrace trace(overlay_only ? "qy.mask_coverage" : "qy.stage_compute");
         const OutputImage<PreviewFrame> output(frame,edits,true);
         const auto& area=output.crop;
         const float scale=std::min(1.f,float(std::clamp(edge, 1, 2048))/std::max(area.w,area.h));
@@ -353,9 +353,15 @@ Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jflo
         for (int y=0;y<h;++y) {
             if (y % 8 == 0 && cancelled()) return nullptr;
             for (int x=0;x<w;++x) {
-                const auto p=output.pixel((2*x+1)*area.w/(2*w),(2*y+1)*area.h/(2*h));
-                const auto v=preview_over_white(p.rgb,p.alpha);
-                pixels[2+size_t(y)*w+x]=static_cast<jint>(0xff000000u|(encode(v[0])<<16)|(encode(v[1])<<8)|encode(v[2]));
+                const int sx = (2*x+1)*area.w/(2*w), sy = (2*y+1)*area.h/(2*h);
+                if (overlay_only) {
+                    const auto opacity = uint32_t(std::lround(output.overlay_coverage(sx, sy) * .48f * 255.f));
+                    pixels[2+size_t(y)*w+x] = static_cast<jint>((opacity << 24) | 0x00ff0000u);
+                } else {
+                    const auto p = output.pixel(sx, sy);
+                    const auto v = preview_over_white(p.rgb, p.alpha);
+                    pixels[2+size_t(y)*w+x] = static_cast<jint>(0xff000000u | (encode(v[0]) << 16) | (encode(v[1]) << 8) | encode(v[2]));
+                }
             }
         }
         if (cancelled()) return nullptr;

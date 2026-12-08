@@ -95,10 +95,46 @@ public:
           crop(rotate_bounds(source_,local_.turns())), alpha(frame.has_alpha), destination(edits.destination) {}
     Pixel pixel(int x, int y) const {
         const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
+        float fx, fy;
+        auto p = original_pixel(x, y, fx, fy);
+        const int sx = int(fx), sy = int(fy);
+        const auto original=p.rgb;
+        const auto sample=[&](int ix,int iy){return base_pixel(ix,iy).rgb;};
+        if (processor_.active()) {
+            p.rgb = processor_.apply(p.rgb, sx, sy, frame_.width, frame_.height,
+                u,v,sample);
+        }
+        if (local_.has_layers())
+            p.rgb=local_.adjust(p.rgb,original,int(std::round(fx)),int(std::round(fy)),frame_.width,frame_.height,sample);
+        p.rgb=export_gamut(p.rgb,destination);
+        return p;
+    }
+    float overlay_coverage(int x, int y) const {
+        float fx, fy;
+        const auto p = original_pixel(x, y, fx, fy);
+        return local_.overlay_coverage(int(std::round(fx)), int(std::round(fy)), frame_.width, frame_.height, p.rgb);
+    }
+
+private:
+    const Frame& frame_;
+    Parameters edits_;
+    Matrix matrix_;
+    professional::Processor processor_;
+    local_edits::Edits local_;
+    const Crop source_;
+    const float exponent_;
+    const bool transformed_, limit_gamut_;
+    // Preview scanlines revisit the same source pixels for neighborhood effects.
+    static constexpr int cache_rows = 64;
+    struct Sample { Pixel pixel{}; int row = -1; };
+    mutable std::vector<Sample> samples_;
+
+    Pixel original_pixel(int x, int y, float& fx, float& fy) const {
+        const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
         const auto mapped=transformed_?local_.source(u,v,source_.w,source_.h):
             std::array<float,2>{float(x),float(y)};
-        const float fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
-        const float fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
+        fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
+        fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
         const int sx=int(fx), sy=int(fy);
         const auto transform = [&](int ix, int iy) { return base_pixel(ix, iy); };
         auto p = transform(sx, sy);
@@ -116,30 +152,8 @@ public:
             }
             p.alpha=blend(p.alpha,tx.alpha,ty.alpha,txy.alpha);
         }
-        const auto original=p.rgb;
-        const auto sample=[&](int ix,int iy){return transform(ix,iy).rgb;};
-        if (processor_.active()) {
-            p.rgb = processor_.apply(p.rgb, sx, sy, frame_.width, frame_.height,
-                u,v,sample);
-        }
-        if (local_.has_layers())
-            p.rgb=local_.adjust(p.rgb,original,int(std::round(fx)),int(std::round(fy)),frame_.width,frame_.height,sample);
-        p.rgb=export_gamut(p.rgb,destination);
         return p;
     }
-private:
-    const Frame& frame_;
-    Parameters edits_;
-    Matrix matrix_;
-    professional::Processor processor_;
-    local_edits::Edits local_;
-    const Crop source_;
-    const float exponent_;
-    const bool transformed_, limit_gamut_;
-    // Preview scanlines revisit the same source pixels for neighborhood effects.
-    static constexpr int cache_rows = 64;
-    struct Sample { Pixel pixel{}; int row = -1; };
-    mutable std::vector<Sample> samples_;
 
     Pixel base_pixel(int x, int y) const {
         Sample* cached = samples_.empty() ? nullptr : &samples_[size_t(y % cache_rows) * frame_.width + x];

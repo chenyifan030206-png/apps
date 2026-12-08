@@ -52,9 +52,9 @@ import kotlin.math.roundToInt
 private val photoBackground = Color(0xFF101010)
 private const val compatiblePreviewEdge = 1024
 
-private data class PreviewRequest(val edits: Edits, val overlay: Int, val interactive: Boolean) {
+private data class PreviewRequest(val edits: Edits, val interactive: Boolean) {
     fun accepts(other: PreviewRequest): Boolean = this == other ||
-        (interactive && other.interactive && overlay == other.overlay &&
+        (interactive && other.interactive &&
             edits.crop == other.edits.crop && edits.geometry == other.edits.geometry)
 }
 
@@ -80,7 +80,7 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
                         val job = async(Dispatchers.Default) {
                             editorCounter("qy.preview_source_width", frame.width.toLong())
                             editorCounter("qy.preview_source_height", frame.height.toLong())
-                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, requested.overlay, signal, edge) }
+                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, -1, signal, edge) }
                         }
                         try {
                             job.await()
@@ -132,11 +132,20 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
         onDispose { lifecycle.removeObserver(observer) }
     }
     val before = original || holding
-    val overlay = edits.masks.indexOfFirst { it.id == model.overlayMask }
+    val coverageLayer = edits.masks.find { it.id == model.overlayMask && it.shapes.none { shape -> shape.type.repair } }
+        ?.copy(opacity = 1f, controls = emptyMap(), visible = true)
+    val coverageEdits = coverageLayer?.let { edits.copy(pro = Pros(), masks = listOf(it)) }
+    val coverage by produceState<Bitmap?>(null, frame, coverageEdits) {
+        value = null
+        val snapshot = coverageEdits ?: return@produceState
+        val small = frame.reduced(640)
+        value = tileWork { snapshot.renderMaskOverlay(small, 0, it, 640) }
+    }
+    val showCoverage = !before && model.effectiveOverlayMask() == coverageLayer?.id && coverageLayer != null
     val displayOnGpu = !fallback && edits.canUseGpuPreview()
     var lastGpuEdits by remember(frame) { mutableStateOf(Edits(crop = edits.crop)) }
     SideEffect { if (displayOnGpu) lastGpuEdits = edits }
-    val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, overlay, model.dragPreview))
+    val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, model.dragPreview))
     val neutral by produceState<Bitmap?>(null, frame, displayOnGpu, edits.crop, edits.geometry) {
         if (displayOnGpu) value = null
         else value = withContext(Dispatchers.Default) {
@@ -313,6 +322,20 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             if (region.width > 1 && region.height > 1) {
                 val detailEdits = if (before) Edits(crop = edits.crop, geometry = edits.geometry) else edits
                 DetailTiles(source, detailEdits, navigation, region, !before && tool == null, Modifier.fillMaxSize())
+            }
+        }
+        if (showCoverage) coverage?.let { mask ->
+            val image = remember(mask) { mask.asImageBitmap() }
+            Canvas(Modifier.fillMaxSize().semantics { contentDescription = "蒙版红色覆盖" }) {
+                val region = currentRegion(IntSize(size.width.roundToInt(), size.height.roundToInt()))
+                val scale = minOf(region.width / mask.width, region.height / mask.height) * navigation.zoom
+                val w = (mask.width * scale).roundToInt().coerceAtLeast(1)
+                val h = (mask.height * scale).roundToInt().coerceAtLeast(1)
+                val x = (region.centerX + navigation.pan.x * region.width - w * .5f).roundToInt()
+                val y = (region.centerY + navigation.pan.y * region.height - h * .5f).roundToInt()
+                clipRect(region.left, region.top, region.left + region.width, region.top + region.height) {
+                    drawImage(image, dstOffset = IntOffset(x, y), dstSize = IntSize(w, h))
+                }
             }
         }
         if (before) {

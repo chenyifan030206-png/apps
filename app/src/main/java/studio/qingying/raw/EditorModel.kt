@@ -92,7 +92,8 @@ internal object NativeRaw {
                              highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int): IntArray?
+                                    highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int,
+                                    overlayOnly: Boolean): IntArray?
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -196,7 +197,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         finishEdit()
         preview(null)
         photoTool = null
-        if (page != 8) overlayMask = null
+        if (page != 8) clearMaskInteraction()
+        else selectedMask?.let { inspectMask(it) }
         if (recentTool != page) {
             recentTool = page
             store.edit().putInt("editor-tool", page).apply()
@@ -205,6 +207,37 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     var selectedMask by mutableStateOf<String?>(null)
     var overlayMask by mutableStateOf<String?>(null)
+    var overlayPolicy by mutableStateOf(OverlayPolicy.Auto)
+        private set
+    var maskInteraction by mutableStateOf(MaskInteraction.Selecting)
+        private set
+
+    fun inspectMask(id: String, interaction: MaskInteraction = MaskInteraction.Selecting) {
+        selectedMask = id
+        overlayMask = id
+        maskInteraction = interaction
+    }
+
+    fun adjustMaskEffect(id: String, transform: (MaskLayer) -> MaskLayer) {
+        maskInteraction = MaskInteraction.Adjusting
+        changeMask(id, transform)
+    }
+
+    fun setMaskOverlayPolicy(policy: OverlayPolicy) {
+        overlayPolicy = policy
+        selectedMask?.let { inspectMask(it, MaskInteraction.Inspecting) }
+    }
+
+    fun clearMaskInteraction() {
+        overlayMask = null
+        maskInteraction = MaskInteraction.Selecting
+    }
+
+    fun effectiveOverlayMask(): String? = when (overlayPolicy) {
+        OverlayPolicy.Off -> null
+        OverlayPolicy.Auto -> overlayMask.takeUnless { maskInteraction == MaskInteraction.Adjusting }
+        OverlayPolicy.Always -> overlayMask
+    }
     var photoTool by mutableStateOf<PhotoTool?>(null)
     private var shapeTarget = 0
     private var repairTarget by mutableStateOf<CurvePoint?>(null)
@@ -465,7 +498,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     settingsOverride = overrides?.second.orEmpty())
                 versions = readVersions(uri)
                 selectedMask = null
-                overlayMask = null
+                clearMaskInteraction()
                 photoTool = null
                 repairTarget = null
                 previewOverride = null
@@ -594,8 +627,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 val layer=MaskLayer(name=region.title,shapes=listOf(MaskShape(ShapeType.AiPerson,coverage=coverage)))
                 update(edits.copy(masks=edits.masks+layer))
                 finishEdit()
-                selectedMask=layer.id
-                overlayMask=layer.id
+                inspectMask(layer.id)
                 photoTool=null
                 status=""
             } catch(e:CancellationException) {throw e}
@@ -609,6 +641,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun changeShape(id: String,index: Int,f: (MaskShape) -> MaskShape) {
+        inspectMask(id, MaskInteraction.EditingShape)
         changeMask(id) { layer ->
             layer.copy(shapes=layer.shapes.mapIndexed { i,s -> if(i==index) f(s) else s })
         }
@@ -620,13 +653,14 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         update(edits.copy(masks=edits.masks+layer))
         finishEdit()
         selectedMask=layer.id
-        if(!type.repair) overlayMask=layer.id
+        if(!type.repair) inspectMask(layer.id)
         (if(autoHeal) PhotoTool.AutoHeal else toolFor(type))?.let { selectPhotoTool(it,layer.id,0) }
     }
 
     fun addShape(id: String,type:ShapeType,op:ShapeOp=ShapeOp.Add) {
         val layer=edits.masks.find { it.id==id } ?: return
         if(layer.shapes.size>=24) return
+        if (!type.repair) inspectMask(id, MaskInteraction.EditingShape)
         changeMask(id) { it.copy(shapes=it.shapes+defaultShape(type).copy(op=op)) }
         finishEdit()
         toolFor(type)?.let { selectPhotoTool(it,id,layer.shapes.size) }
@@ -657,7 +691,11 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
 
     fun selectPhotoTool(tool:PhotoTool,id:String?=null,shape:Int=0) {
         repairTarget=null
-        if(id!=null) selectedMask=id
+        if(id!=null) {
+            if (tool == PhotoTool.MaskBrush || tool == PhotoTool.MaskPolygon || tool == PhotoTool.MaskColor)
+                inspectMask(id, MaskInteraction.EditingShape)
+            else selectedMask=id
+        }
         shapeTarget=shape
         photoTool=tool
     }
@@ -1042,7 +1080,20 @@ internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap 
 
 internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal, edge) ?: return null
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(), signal, edge, false) ?: return null
+    val bitmap = Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
+    if (overlay < 0) return bitmap
+    val mask = renderMaskOverlay(proxy, overlay, signal, edge) ?: return bitmap
+    val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+    android.graphics.Canvas(result).drawBitmap(mask, 0f, 0f, null)
+    bitmap.recycle()
+    mask.recycle()
+    return result
+}
+
+internal fun Edits.renderMaskOverlay(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
+    val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(overlay), signal, edge, true) ?: return null
     return Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
 }
 

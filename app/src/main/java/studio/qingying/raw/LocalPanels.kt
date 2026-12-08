@@ -8,6 +8,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
+internal enum class OverlayPolicy(val title: String) {
+    Auto("自动覆盖"), Always("始终覆盖"), Off("关闭覆盖")
+}
+
+internal enum class MaskInteraction { Selecting, EditingShape, Adjusting, Inspecting }
+
 internal enum class PhotoTool(val label: String) {
     MaskBrush("在照片上绘制一笔"), MaskPolygon("按轮廓拖动，抬手闭合"),
     RepairClone("先点目标，再点取样位置"), RepairHeal("先点目标，再点取样位置"),
@@ -40,7 +46,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (layer in visible) FilterChip(layer.id == selected?.id, {
             model.photoTool = null
-            model.selectedMask = layer.id
+            if (repairs) model.selectedMask = layer.id else model.inspectMask(layer.id)
         }, label = { Text(layer.name) })
     }
     selected ?: return
@@ -49,10 +55,23 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     Row(Modifier.horizontalScroll(rememberScrollState())) {
         TextButton(onClick = { edit { it.copy(visible = !it.visible) }; done() }) { Text(if (selected.visible) "隐藏" else "显示") }
         if (!repairs) {
-            TextButton(onClick = { model.overlayMask = if (model.overlayMask == selected.id) null else selected.id }) {
-                Text(if (model.overlayMask == selected.id) "隐藏覆盖" else "显示覆盖")
+            var policyMenu by remember { mutableStateOf(false) }
+            val overlayVisible = model.effectiveOverlayMask() == selected.id
+            TextButton(onClick = {
+                if (overlayVisible) model.overlayMask = null
+                else if (model.overlayPolicy == OverlayPolicy.Off) model.setMaskOverlayPolicy(OverlayPolicy.Auto)
+                else model.inspectMask(selected.id, MaskInteraction.Inspecting)
+            }) { Text(if (overlayVisible) "隐藏覆盖" else "显示覆盖") }
+            Box {
+                TextButton(onClick = { policyMenu = true }) { Text(model.overlayPolicy.title) }
+                DropdownMenu(policyMenu, { policyMenu = false }) {
+                    for (policy in OverlayPolicy.entries) DropdownMenuItem(text = { Text(policy.title) }, onClick = {
+                        policyMenu = false
+                        model.setMaskOverlayPolicy(policy)
+                    })
+                }
             }
-            TextButton(onClick = { edit { it.copy(inverted = !it.inverted) }; done() }) { Text(if (selected.inverted) "取消反相" else "反相") }
+            TextButton(onClick = { model.inspectMask(selected.id, MaskInteraction.EditingShape); edit { it.copy(inverted = !it.inverted) }; done() }) { Text(if (selected.inverted) "取消反相" else "反相") }
         }
         TextButton(onClick = { rename = selected.name }) { Text("重命名") }
         TextButton(enabled = masks.size < 24, onClick = { model.duplicateMask(selected.id) }) { Text("复制") }
@@ -66,10 +85,10 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
             }) { Text("保存") } },
             dismissButton = { TextButton(onClick = { rename = null }) { Text("取消") } })
     }
-    EditSlider("不透明度", selected.opacity, 0f..1f, true, "", { value -> edit { it.copy(opacity = value) } }, ::done, 1f)
+    EditSlider("不透明度", selected.opacity, 0f..1f, true, "", { value -> model.adjustMaskEffect(selected.id) { it.copy(opacity = value) } }, ::done, 1f)
     if (!repairs) {
-        TextButton(enabled=selected.controls.isNotEmpty(),onClick={edit {it.copy(controls=emptyMap())};done()}) {Text("重置局部调整")}
-        EditSlider("扩张/收缩", selected.expansion, -.2f.. .2f, true, "", { value -> edit { it.copy(expansion = value) } }, ::done)
+        TextButton(enabled=selected.controls.isNotEmpty(),onClick={model.adjustMaskEffect(selected.id) { it.copy(controls=emptyMap()) };done()}) {Text("重置局部调整")}
+        EditSlider("扩张/收缩", selected.expansion, -.2f.. .2f, true, "", { value -> model.inspectMask(selected.id, MaskInteraction.EditingShape); edit { it.copy(expansion = value) } }, ::done)
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             TextButton(enabled=selected.shapes.size<24,onClick={
                 shapeIndex=selected.shapes.size
@@ -85,7 +104,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     val shape = selected.shapes.getOrNull(index)
     if (shape != null) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for ((i, s) in selected.shapes.withIndex()) FilterChip(i == index, { shapeIndex = i; model.photoTool = null }, label = { Text("${i+1} ${s.type.title}") })
+            for ((i, s) in selected.shapes.withIndex()) FilterChip(i == index, { shapeIndex = i; model.photoTool = null; if (!repairs) model.inspectMask(selected.id) }, label = { Text("${i+1} ${s.type.title}") })
         }
         fun editShape(f: (MaskShape) -> MaskShape) = model.changeShape(selected.id,index,f)
         if (!repairs && index > 0) {
@@ -117,7 +136,7 @@ internal fun LocalPanel(model: EditorModel, repairs: Boolean) {
     }
     if (!repairs) for (control in LocalControl.entries) {
         val range = if (control == LocalControl.Exposure) -2f..2f else -1f..1f
-        EditSlider(control.title, selected[control], range, true, "", { value -> edit { it.set(control, value) } }, ::done)
+        EditSlider(control.title, selected[control], range, true, "", { value -> model.adjustMaskEffect(selected.id) { it.set(control, value) } }, ::done)
     }
 }
 

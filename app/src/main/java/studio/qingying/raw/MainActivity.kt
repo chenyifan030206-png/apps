@@ -91,7 +91,7 @@ private fun Studio(model: EditorModel) {
     BackHandler(inEditor) {
         when {
             focused != null -> focused = null
-            editing -> { editing = false; model.finishEdit(); model.photoTool = null; model.preview(null); model.overlayMask = null }
+            editing -> { editing = false; model.finishEdit(); model.photoTool = null; model.preview(null); model.clearMaskInteraction() }
             else -> model.showLibrary()
         }
     }
@@ -102,7 +102,10 @@ private fun Studio(model: EditorModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, model) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) model.finishEdit()
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                model.finishEdit()
+                model.clearMaskInteraction()
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -158,7 +161,7 @@ private fun Studio(model: EditorModel) {
                     model.finishEdit()
                     model.photoTool = null
                     model.preview(null)
-                    model.overlayMask = null
+                    model.clearMaskInteraction()
                 }
             }, Modifier.weight(1f).fillMaxWidth())
         }
