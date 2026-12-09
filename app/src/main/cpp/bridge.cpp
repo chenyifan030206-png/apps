@@ -386,7 +386,7 @@ extern "C" JNIEXPORT jint JNICALL
 Java_studio_qingying_raw_NativeRaw_exportProgress(JNIEnv*, jobject, jlong task) {
     const auto& control = *reinterpret_cast<ExportControl*>(task);
     if (control.phase.load() == 0) return -1;
-    return 100 * control.completed.load() / std::max(1, control.total.load());
+    return jint(100LL * control.completed.load() / std::max(1, control.total.load()));
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -477,39 +477,59 @@ Java_studio_qingying_raw_NativeRaw_buildTileStore(JNIEnv* env, jobject, jstring 
     });
 }
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_studio_qingying_raw_NativeRaw_renderTile(JNIEnv* env, jobject, jstring path, jobject bitmap,
+extern "C" JNIEXPORT jlong JNICALL
+Java_studio_qingying_raw_NativeRaw_openTileRaster(JNIEnv* env, jobject, jstring path) {
+    return guarded<jlong>(env, [&] {
+        const NativeTrace trace("qy.tile.source_map");
+        const Utf input(env, path);
+        return reinterpret_cast<jlong>(new MappedTileRaster(input.get()));
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_closeTileRaster(JNIEnv*, jobject, jlong source) {
+    delete reinterpret_cast<MappedTileRaster*>(source);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_studio_qingying_raw_NativeRaw_renderTile(JNIEnv* env, jobject, jlong source, jobject bitmap, jobject target,
         jint left, jint top, jint width, jint height, jint crop, jfloatArray basic, jfloatArray pro,
         jobject signal) {
-    return guarded<jintArray>(env, [&]() -> jintArray {
+    return guarded<jboolean>(env, [&] {
         const NativeTrace trace("qy.tile.develop");
         const auto is_cancelled = env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z");
         const auto cancelled = [&] { return env->CallBooleanMethod(signal, is_cancelled); };
         const auto values = copy_floats(env, basic);
         if (values.size() != 6 || width <= 0 || width > 512 || height <= 0 || height > 512)
             throw std::runtime_error("无效的原图分块尺寸或参数");
+        AndroidBitmapInfo info{};
+        if (AndroidBitmap_getInfo(env, target, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || int(info.width) != width || int(info.height) != height)
+            throw std::runtime_error("无效的分块输出缓冲");
+        void* pixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, target, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
+            throw std::runtime_error("无法锁定分块输出缓冲");
+        const auto unlock = [&](void*) { AndroidBitmap_unlockPixels(env, target); };
+        const std::unique_ptr<void, decltype(unlock)> destination(pixels, unlock);
         const Parameters edits{values[0],values[1],values[2],values[3],values[4],values[5],crop,copy_floats(env,pro)};
-        const auto render = [&](const auto& frame) -> jintArray {
+        const auto render = [&](const auto& frame) {
             const OutputImage output(frame, edits, false);
             if (left < 0 || top < 0 || left > output.crop.w - width || top > output.crop.h - height)
                 throw std::runtime_error("原图分块超出照片边界");
-            std::vector<jint> pixels(size_t(width) * height);
             for (int y = 0; y < height; ++y) {
-                if ((y & 15) == 0 && cancelled()) return nullptr;
+                if ((y & 15) == 0 && cancelled()) return false;
+                auto* row = static_cast<uint8_t*>(pixels) + size_t(y) * info.stride;
                 for (int x = 0; x < width; ++x) {
                     const auto px = output.pixel(left + x, top + y);
                     const auto rgb = preview_over_white(px.rgb, px.alpha);
-                    pixels[size_t(y) * width + x] = static_cast<jint>(
-                        0xff000000u | (encode(rgb[0]) << 16) | (encode(rgb[1]) << 8) | encode(rgb[2]));
+                    for (int c = 0; c < 3; ++c) row[4 * x + c] = uint8_t(encode(rgb[c]));
+                    row[4 * x + 3] = 255;
                 }
             }
-            if (cancelled()) return nullptr;
-            const auto array = env->NewIntArray(jsize(pixels.size()));
-            if (array) env->SetIntArrayRegion(array, 0, jsize(pixels.size()), pixels.data());
-            return array;
+            return !cancelled();
         };
-        if (bitmap) return render(BitmapFrame(env, bitmap));
-        const Utf input(env, path);
-        return render(MappedTileRaster(input.get()));
+        if (bitmap) return jboolean(render(BitmapFrame(env, bitmap)));
+        if (!source) throw std::runtime_error("原图分块源已关闭");
+        return jboolean(render(*reinterpret_cast<const MappedTileRaster*>(source)));
     });
 }

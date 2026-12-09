@@ -84,6 +84,9 @@ internal fun DetailTiles(
     }
     }
     val source = session?.getOrNull()
+    DisposableEffect(source) {
+        onDispose { if (source != null) closeTileSession(source) }
+    }
     val sourceArea = source?.let {
         val crop = edits.geometry.nativeCrop(it.originalWidth, it.originalHeight, edits.crop)
         edits.geometry.outputBounds(crop).let { bounds -> bounds[2] to bounds[3] }

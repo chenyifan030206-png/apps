@@ -82,9 +82,10 @@ internal object NativeRaw {
     init { System.loadLibrary("qingying") }
     external fun buildTileStore(source: String, bitmap: Bitmap?, kind: Int, destination: String,
                                 cancellation: CancellationSignal)
-    external fun renderTile(path: String, bitmap: Bitmap?, left: Int, top: Int, width: Int, height: Int,
-                            crop: Int, basic: FloatArray, pro: FloatArray?,
-                            cancellation: CancellationSignal): IntArray?
+    external fun openTileRaster(path: String): Long
+    external fun closeTileRaster(source: Long)
+    external fun renderTile(source: Long, bitmap: Bitmap?, output: Bitmap, left: Int, top: Int, width: Int, height: Int,
+                            crop: Int, basic: FloatArray, pro: FloatArray?, cancellation: CancellationSignal): Boolean
     external fun decode(path: String, edge: Int = 1400): Proxy
     external fun isRaw(path: String): Boolean
     external fun rasterPreview(bitmap: Bitmap, edge: Int = 1400): Proxy
