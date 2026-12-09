@@ -24,7 +24,7 @@ def memory(dev, path):
     return [pid, pss.group(1), rss.group(1), native.group(1)]
 
 
-def edit_sample(dev, photo, pass_index):
+def edit_sample(dev, photo, pass_index, export_to_album):
     dev.click(photo)
     if required_button(dev, "光线") is None:
         dev.click("编辑")
@@ -34,6 +34,17 @@ def edit_sample(dev, photo, pass_index):
     left, top, right, bottom = bounds(node)
     y = (top + bottom) // 2
     starts = ((left * 2 + right) // 3, (left + right * 2) // 3)
+    if export_to_album:
+        def export_count():
+            return dev.run("logcat", "-d", "-s", "QyExport:I").count(b"task_released")
+        initial = export_count()
+        dev.click("导出")
+        dev.click("保存到相册")
+        timeout = time.monotonic() + 55
+        while export_count() <= initial:
+            if time.monotonic() >= timeout:
+                raise RuntimeError("Export task did not release")
+            time.sleep(.2)
     dev.shell("input", "swipe", starts[pass_index % 2], y, starts[(pass_index + 1) % 2], y, 400)
     dev.shell("input", "keyevent", "KEYCODE_HOME")
     time.sleep(1)
@@ -49,6 +60,7 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--photo", action="append", required=True)
+    parser.add_argument("--export-to-album", action="store_true")
     options = parser.parse_args()
     if len(options.photo) < 2:
         parser.error("Select two or more imported photos")
@@ -67,10 +79,13 @@ def main():
             time.sleep(max(0, started + i * 60 - time.monotonic()))
             label = "start" if i == 0 else options.photo[(i - 1) % len(options.photo)]
             if i:
-                edit_sample(dev, label, i)
+                edit_sample(dev, label, i, options.export_to_album)
             counters = memory(dev, options.out / f"meminfo-{i:02d}.txt")
             out.writerow([label, round(time.monotonic() - started, 1), *counters])
             csv_file.flush()
+            print(label, counters, flush=True)
+    if options.export_to_album:
+        (options.out / "export-log.txt").write_bytes(dev.run("logcat", "-d", "-s", "QyExport:I"))
 
 
 if __name__ == "__main__":
