@@ -82,6 +82,8 @@ internal object NativeRaw {
     init { System.loadLibrary("qingying") }
     external fun buildTileStore(source: String, bitmap: Bitmap?, kind: Int, destination: String,
                                 cancellation: CancellationSignal)
+    external fun nextLabFrame(display: Long, surface: Long): Long
+    external fun labFrameTimes(display: Long, surface: Long, frame: Long): LongArray
     external fun openTileRaster(path: String): Long
     external fun closeTileRaster(source: Long)
     external fun renderTile(source: Long, bitmap: Bitmap?, output: Bitmap, left: Int, top: Int, width: Int, height: Int,

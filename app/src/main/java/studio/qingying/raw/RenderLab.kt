@@ -2,7 +2,7 @@ package studio.qingying.raw
 
 import android.content.Context
 import android.os.PowerManager
-import android.view.Choreographer
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,9 +25,9 @@ internal val renderLabEnabled = BuildConfig.DEBUG || BuildConfig.PROFILEABLE_BUI
 internal enum class LabCase(val title: String, val available: Boolean = true) {
     A0("原编辑器基线"),
     A1("滑块更新，照片固定"),
-    A2("参数直送，界面固定", false),
-    A3("已显影纹理平移", false),
-    A4("基础曝光，独立 EGL", false),
+    A2("参数直送，界面固定"),
+    A3("已显影纹理平移"),
+    A4("基础曝光，独立 EGL"),
     A5("完整 GLES 色彩"),
     A6("编译 LUT", false),
     A7("邻域缓存 / 精度对照", false),
@@ -58,6 +58,7 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
     var run by remember { mutableStateOf<List<LabCase>>(emptyList()) }
     var trial by remember { mutableIntStateOf(0) }
     var active by remember { mutableStateOf<LabCase?>(null) }
+    var manual by remember { mutableStateOf(false) }
     var level by remember { mutableFloatStateOf(0f) }
     var message by remember { mutableStateOf("打开一张照片后运行。轨迹使用固定时钟，导出的 CSV 不含照片、路径或 EXIF。") }
     var labView by remember { mutableStateOf<View?>(null) }
@@ -77,6 +78,7 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
                 (labView as? GpuPreview)?.onPause()
                 run = emptyList()
                 active = null
+                manual = false
             }
             if (event == Lifecycle.Event.ON_START) (labView as? GpuPreview)?.onResume()
         }
@@ -84,8 +86,8 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
         onDispose { lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(run) {
-        for ((index, mode) in run.withIndex()) {
-            trial = index + 1
+        for (mode in run) {
+            trial++
             active = mode
             level = 0f
             val power = context.getSystemService(PowerManager::class.java)
@@ -117,13 +119,16 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
                         view.submit(frame, current, state.zoom, state.panX, state.panY, state.region)
                         log.event("legacy_request", trial, mode, rev)
                     }
+                    is RealtimeRenderEngine -> view.submit(state, now, trial, mode)
                 }
             } while (now - started < 10_000_000_000L)
             log.event("trial_end", trial, mode)
         }
-        if (run.isNotEmpty()) message = "轨迹结束。呈现能力以 CSV 事件为准。"
-        active = null
-        run = emptyList()
+        if (run.isNotEmpty()) {
+            message = "轨迹结束。呈现能力以 CSV 事件为准。"
+            active = null
+            run = emptyList()
+        }
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
@@ -135,8 +140,27 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
                     val mode = active
                     if (mode != null) AndroidView(
                         factory = { ctx ->
-                            val view = GpuPreview(ctx, {}, { message = "原 GLSurfaceView 渲染失败" })
-                            view.also { labView = it }
+                            val view = if (mode in listOf(LabCase.A0, LabCase.A1, LabCase.A5))
+                                GpuPreview(ctx, {}, { message = "原 GLSurfaceView 渲染失败" })
+                            else RealtimeRenderEngine(ctx, log) { message = "实验 EGL 路径不可用" }
+                            view.also {
+                                labView = it
+                                if (manual && it is RealtimeRenderEngine) {
+                                    it.setOnTouchListener { target, event ->
+                                        when (event.actionMasked) {
+                                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                                                val ev = 2f * (event.x / target.width.coerceAtLeast(1) - .5f)
+                                                it.submit(PreviewState(frame, Edits(ev = ev), 1f, 0f, 0f,
+                                                    CanvasRegion.full(target.width, target.height)),
+                                                    event.eventTime * 1_000_000L, trial, LabCase.A4, fromTouch = true)
+                                                true
+                                            }
+                                            MotionEvent.ACTION_CANCEL -> true
+                                            else -> false
+                                        }
+                                    }
+                                }
+                            }
                         },
                         onRelease = { view ->
                             (view as? GpuPreview)?.onPause()
@@ -149,7 +173,7 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
                 LabCase.entries.chunked(5).forEach { group ->
                     Row {
                         group.forEach { mode ->
-                            TextButton(onClick = { run = listOf(mode) }, enabled = mode.available && run.isEmpty(),
+                            TextButton(onClick = { run = listOf(mode) }, enabled = mode.available && run.isEmpty() && !manual,
                                 modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) { Text(mode.name) }
                         }
                     }
@@ -157,8 +181,20 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
                 Row {
                     TextButton(onClick = {
                         run = (1..5).flatMap { seed -> LabCase.entries.filter { it.available }.shuffled(kotlin.random.Random(seed)) }
-                    }, enabled = run.isEmpty()) { Text("运行可用对照 ×5") }
-                    TextButton(onClick = { save.launch("qingying-renderlab.csv") }, enabled = run.isEmpty()) { Text("导出 CSV") }
+                    }, enabled = run.isEmpty() && !manual) { Text("运行可用对照 ×5") }
+                    TextButton(onClick = {
+                        manual = !manual
+                        if (manual) {
+                            trial++
+                            message = "在照片区域横向拖动，记录触点到显示。"
+                            active = LabCase.A4
+                        } else {
+                            log.event("trial_end", trial, LabCase.A4)
+                            active = null
+                            message = "触控诊断结束。"
+                        }
+                    }, enabled = run.isEmpty()) { Text(if (manual) "结束触控" else "触控测试") }
+                    TextButton(onClick = { save.launch("qingying-renderlab.csv") }, enabled = run.isEmpty() && !manual) { Text("导出 CSV") }
                     TextButton(onClick = onClose) { Text("关闭") }
                 }
                 active?.let { Text("第 $trial 轮 · ${it.name} ${it.title}") }
@@ -166,4 +202,3 @@ internal fun RenderLab(frame: Proxy, edits: Edits, onClose: () -> Unit) {
         }
     }
 }
-
