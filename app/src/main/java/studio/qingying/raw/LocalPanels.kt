@@ -154,25 +154,8 @@ internal fun GeometryPanel(model: EditorModel) {
     val e = model.edits
     val g = e.geometry
     fun update(f: (Geometry) -> Geometry) = model.update(model.edits.copy(geometry = f(model.edits.geometry)))
-    fun commit(f: (Geometry) -> Geometry) { update(f); model.finishEdit() }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("原始", "1:1", "4:5", "16:9").forEachIndexed { index, name ->
-            FilterChip(e.crop == index, { model.update(e.copy(crop = index)); model.finishEdit() }, label = { Text(name) })
-        }
-    }
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        TextButton(onClick = { commit { it.copy(turns = (it.turns+3) and 3) } }) { Text("左转") }
-        TextButton(onClick = { commit { it.copy(turns = (it.turns+1) and 3) } }) { Text("右转") }
-        TextButton(onClick = { commit { it.copy(flipX = !it.flipX) } }) { Text("水平翻转") }
-        TextButton(onClick = { commit { it.copy(flipY = !it.flipY) } }) { Text("垂直翻转") }
-    }
-    EditSlider("拉直", g.angle, -45f..45f, true, "°", { v -> update { it.copy(angle=v) } }, model::finishEdit)
-    EditSlider("左边界", g.left, 0f..(g.right-.08f).coerceAtLeast(.01f), true, "", { v -> update { it.copy(left=v) } }, model::finishEdit)
-    EditSlider("右边界", g.right, (g.left+.08f).coerceAtMost(.99f)..1f, true, "", { v -> update { it.copy(right=v) } }, model::finishEdit, 1f)
-    EditSlider("上边界", g.top, 0f..(g.bottom-.08f).coerceAtLeast(.01f), true, "", { v -> update { it.copy(top=v) } }, model::finishEdit)
-    EditSlider("下边界", g.bottom, (g.top+.08f).coerceAtMost(.99f)..1f, true, "", { v -> update { it.copy(bottom=v) } }, model::finishEdit, 1f)
     EditSlider("水平透视", g.perspectiveX, -1f..1f, true, "", { v -> update { it.copy(perspectiveX=v) } }, model::finishEdit)
     EditSlider("垂直透视", g.perspectiveY, -1f..1f, true, "", { v -> update { it.copy(perspectiveY=v) } }, model::finishEdit)
     EditSlider("径向畸变", g.radial, -1f..1f, true, "", { v -> update { it.copy(radial=v) } }, model::finishEdit)
-    TextButton(onClick = { model.update(e.copy(crop=0,geometry=Geometry())); model.finishEdit() }) { Text("重置几何") }
+    TextButton(onClick = { update { it.copy(perspectiveX = 0f, perspectiveY = 0f, radial = 0f) }; model.finishEdit() }) { Text("重置透视") }
 }

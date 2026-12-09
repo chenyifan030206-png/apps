@@ -85,7 +85,7 @@ internal fun DetailTiles(
     val source = session?.getOrNull()
     val sourceArea = source?.let {
         val crop = edits.geometry.nativeCrop(it.originalWidth, it.originalHeight, edits.crop)
-        if (edits.geometry.turns and 1 == 1) crop[3] to crop[2] else crop[2] to crop[3]
+        edits.geometry.outputBounds(crop).let { bounds -> bounds[2] to bounds[3] }
     }
     val transform = sourceArea?.let { (width, height) ->
         ViewportTransform(region, width, height, navigation.zoom, navigation.pan.x, navigation.pan.y)

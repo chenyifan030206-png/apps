@@ -69,14 +69,32 @@ data class MaskLayer(
     }
 }
 
+/** Normalized rectangle in the full oriented, transformed output plane (version 2). */
+data class CropSpec(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    init {
+        require(left in 0f..1f && top in 0f..1f && right in 0f..1f && bottom in 0f..1f)
+        require(left < right && top < bottom)
+    }
+    internal fun packet() = listOf(left, top, right, bottom)
+    internal fun pixels(width: Int, height: Int): IntArray {
+        val x = (left * width).roundToInt().coerceIn(0, width - 1)
+        val y = (top * height).roundToInt().coerceIn(0, height - 1)
+        val r = (right * width).roundToInt().coerceIn(x + 1, width)
+        val b = (bottom * height).roundToInt().coerceIn(y + 1, height)
+        return intArrayOf(x, y, r - x, b - y)
+    }
+    companion object { val Full = CropSpec(0f, 0f, 1f, 1f) }
+}
+
 data class Geometry(
     val angle:Float=0f,val turns:Int=0,val flipX:Boolean=false,val flipY:Boolean=false,
     val left:Float=0f,val top:Float=0f,val right:Float=1f,val bottom:Float=1f,
-    val perspectiveX:Float=0f,val perspectiveY:Float=0f,val radial:Float=0f
+    val perspectiveX:Float=0f,val perspectiveY:Float=0f,val radial:Float=0f,
+    val outputCrop: CropSpec? = null
 ) {
     internal fun packet()=listOf(angle,turns.toFloat(), if(flipX)1f else 0f,if(flipY)1f else 0f,
         left,top,right,bottom,perspectiveX,perspectiveY,radial)
-    internal fun json()=JSONArray(packet())
+    internal fun json()=JSONArray(packet() + (outputCrop?.let { listOf(2f) + it.packet() } ?: emptyList()))
     internal fun nativeCrop(width:Int,height:Int,ratio:Int):IntArray {
         val (w,h)=cropSize(width,height,ratio)
         val l=(left*w).roundToInt().coerceIn(0,w-1)
@@ -86,13 +104,21 @@ data class Geometry(
         return intArrayOf((width-w)/2+l,(height-h)/2+t,r-l,b-t)
     }
 
+    internal fun outputBounds(source: IntArray): IntArray {
+        val rotated = (turns and 1) == 1
+        val width = source[if (rotated) 3 else 2]
+        val height = source[if (rotated) 2 else 3]
+        return outputCrop?.pixels(width, height) ?: intArrayOf(0, 0, width, height)
+    }
+
     internal fun sourcePoint(u:Float,v:Float,w:Int,h:Int,ratio:Int):CurvePoint {
         val (left,top,cw,ch)=nativeCrop(w,h,ratio)
         val turn=turns and 3
         val ow=if(turn%2==1)ch else cw
         val oh=if(turn%2==1)cw else ch
-        val xx=u-.5f
-        val yy=v-.5f
+        val crop = outputBounds(intArrayOf(left,top,cw,ch))
+        val xx=(crop[0] + u * crop[2])/ow-.5f
+        val yy=(crop[1] + v * crop[3])/oh-.5f
         val zoom=1f+abs(perspectiveX)*.38f+abs(perspectiveY)*.38f+max(0f,radial)*.45f
         val r=1f+radial*(xx*xx+yy*yy)*1.6f
         val denom=(1f+perspectiveX*xx*.6f+perspectiveY*yy*.6f).coerceAtLeast(.4f)
@@ -106,11 +132,12 @@ data class Geometry(
     }
     companion object {
         internal fun read(a:JSONArray?):Geometry {
-            if(a==null || a.length()!=11) return Geometry()
+            if(a==null || a.length()!=11 && a.length()!=16) return Geometry()
             fun v(i:Int)=a.getDouble(i).toFloat().also{require(it.isFinite())}
             return runCatching { Geometry(v(0).coerceIn(-45f,45f),v(1).toInt() and 3,v(2)>0f,v(3)>0f,
                 v(4).coerceIn(0f,.9f),v(5).coerceIn(0f,.9f),v(6).coerceIn(.1f,1f),v(7).coerceIn(.1f,1f),
-                v(8).coerceIn(-1f,1f),v(9).coerceIn(-1f,1f),v(10).coerceIn(-1f,1f)) }.getOrDefault(Geometry())
+                v(8).coerceIn(-1f,1f),v(9).coerceIn(-1f,1f),v(10).coerceIn(-1f,1f),
+                if (a.length()==16 && v(11)==2f) CropSpec(v(12),v(13),v(14),v(15)) else null) }.getOrDefault(Geometry())
         }
     }
 }
@@ -139,5 +166,6 @@ internal fun Edits.rendererPacket(maskOverlay:Int=-1):FloatArray? {
             }
         }
     }
+    geometry.outputCrop?.let { tail.add(2f); tail.addAll(it.packet()) }
     return base + tail.toFloatArray()
 }

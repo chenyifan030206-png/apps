@@ -82,19 +82,27 @@ inline Crop rotate_bounds(Crop source,int turns) {
     return {0,0,turns%2?source.h:source.w,turns%2?source.w:source.h};
 }
 
+inline Crop plane_crop(Crop plane, const std::array<float,4>& edges) {
+    const int left = std::clamp(int(std::lround(edges[0]*plane.w)), 0, plane.w-1);
+    const int top = std::clamp(int(std::lround(edges[1]*plane.h)), 0, plane.h-1);
+    const int right = std::clamp(int(std::lround(edges[2]*plane.w)), left+1, plane.w);
+    const int bottom = std::clamp(int(std::lround(edges[3]*plane.h)), top+1, plane.h);
+    return {left, top, right-left, bottom-top};
+}
+
 template<class Frame>
 class OutputImage {
 public:
     OutputImage(const Frame& frame, const Parameters& edits, bool cache_preview_samples = false)
         : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
           local_(edits.pro), source_(custom_crop(centered_crop(frame.width, frame.height, edits.crop),local_)),
-          exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
+          plane_(rotate_bounds(source_,local_.turns())), exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
           limit_gamut_(edits.destination == 0 || processor_.active() || local_.has_layers()),
           samples_(cache_preview_samples && !transformed_ && (processor_.samples_neighbors() || local_.samples_neighbors())
               ? size_t(frame.width) * std::min(frame.height, cache_rows) : 0),
-          crop(rotate_bounds(source_,local_.turns())), alpha(frame.has_alpha), destination(edits.destination) {}
+          crop(plane_crop(plane_,local_.output_crop)), alpha(frame.has_alpha), destination(edits.destination) {}
     Pixel pixel(int x, int y) const {
-        const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
+        const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
         float fx, fy;
         auto p = original_pixel(x, y, fx, fy);
         const int sx = int(fx), sy = int(fy);
@@ -121,7 +129,7 @@ private:
     Matrix matrix_;
     professional::Processor processor_;
     local_edits::Edits local_;
-    const Crop source_;
+    const Crop source_, plane_;
     const float exponent_;
     const bool transformed_, limit_gamut_;
     // Preview scanlines revisit the same source pixels for neighborhood effects.
@@ -130,9 +138,9 @@ private:
     mutable std::vector<Sample> samples_;
 
     Pixel original_pixel(int x, int y, float& fx, float& fy) const {
-        const float u=(x+.5f)/crop.w, v=(y+.5f)/crop.h;
+        const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
         const auto mapped=transformed_?local_.source(u,v,source_.w,source_.h):
-            std::array<float,2>{float(x),float(y)};
+            std::array<float,2>{float(x+crop.x),float(y+crop.y)};
         fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
         fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
         const int sx=int(fx), sy=int(fy);

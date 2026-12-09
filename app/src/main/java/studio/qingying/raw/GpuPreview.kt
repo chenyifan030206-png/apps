@@ -68,7 +68,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
     private var texture = 0
     private var width = 0
     private var height = 0
-    private var locations = IntArray(13)
+    private var locations = IntArray(14)
     private var developed = DevelopedLayer()
     private var original = DevelopedLayer()
     private val neutralEdits = Array(4) { Edits(crop = it) }
@@ -107,7 +107,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
                 framebuffer = framebuffers[1]
             }
             locations = arrayOf("row0", "row1", "row2", "tone", "crop", "image", "sceneReferred", "placement",
-                "levels", "zones", "colorAmount", "geometry", "orientation").map {
+                "levels", "zones", "colorAmount", "geometry", "orientation", "outputWindow").map {
                 GL.glGetUniformLocation(program, it)
             }.toIntArray()
             GL.glGenTextures(1, status, 0)
@@ -172,9 +172,9 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             }
             val p = current.edits
             val bounds = p.geometry.nativeCrop(current.frame.width, current.frame.height, p.crop)
-            val rotated = (p.geometry.turns and 1) != 0
-            val cw = bounds[if (rotated) 3 else 2]
-            val ch = bounds[if (rotated) 2 else 3]
+            val output = p.geometry.outputBounds(bounds)
+            val cw = output[2]
+            val ch = output[3]
             // Budget for the full surface, independently of panel and pan.
             val screenFit = min(width.toFloat() / cw, height.toFloat() / ch)
             val capacity = min(1f, screenFit)
@@ -260,6 +260,11 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             val geometry = edits.geometry
             GL.glUniform4f(locations[11], geometry.angle, geometry.perspectiveX, geometry.perspectiveY, geometry.radial)
             GL.glUniform3i(locations[12], geometry.turns and 3, if (geometry.flipX) 1 else 0, if (geometry.flipY) 1 else 0)
+            val output = geometry.outputBounds(bounds)
+            val rotated = (geometry.turns and 1) != 0
+            val pw = bounds[if (rotated) 3 else 2].toFloat()
+            val ph = bounds[if (rotated) 2 else 3].toFloat()
+            GL.glUniform4f(locations[13], output[0] / pw, output[1] / ph, output[2] / pw, output[3] / ph)
             GL.glUniform1i(locations[5], 0)
             GL.glUniform1i(locations[6], if (frame.sceneReferred) 1 else 0)
             GL.glUniform4f(locations[7], 1f, 1f, 0f, 0f)
@@ -322,7 +327,7 @@ precision highp float;
 uniform highp sampler2D image;
 uniform bool sceneReferred;
 uniform vec3 row0, row1, row2, tone, levels;
-uniform vec4 crop, zones, geometry;
+uniform vec4 crop, zones, geometry, outputWindow;
 uniform ivec3 orientation;
 uniform vec2 colorAmount;
 in vec2 uv;
@@ -443,12 +448,13 @@ vec4 developBase(vec4 source) {
 }
 vec4 transformedBase() {
     ivec2 dimensions = textureSize(image, 0);
+    vec2 planeUv = outputWindow.xy + uv * outputWindow.zw;
     if (all(equal(geometry, vec4(0.0))) && all(equal(orientation, ivec3(0)))) {
-        return developBase(texture(image, (crop.xy + uv*crop.zw)/vec2(dimensions)));
+        return developBase(texture(image, (crop.xy + planeUv*crop.zw)/vec2(dimensions)));
     }
     int turn = orientation.x;
     vec2 outputSize = (turn % 2) == 0 ? crop.zw : crop.wz;
-    vec2 xy = uv - .5;
+    vec2 xy = planeUv - .5;
     float angle = radians(geometry.x), ca = cos(angle), sa = sin(angle);
     float scale = 1.0 + .38*(abs(geometry.y)+abs(geometry.z)) + .45*max(0.0,geometry.w);
     float radial = 1.0 + geometry.w*dot(xy,xy)*1.6;

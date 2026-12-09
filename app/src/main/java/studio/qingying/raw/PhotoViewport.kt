@@ -156,7 +156,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
     val canNavigate by rememberUpdatedState(model.canNavigatePhotos && !original)
     val bounds = remember(frame, edits.geometry, edits.crop) {
         val crop = edits.geometry.nativeCrop(frame.width, frame.height, edits.crop)
-        if (edits.geometry.turns % 2 == 1) crop[3] to crop[2] else crop[2] to crop[3]
+        edits.geometry.outputBounds(crop).let { it[2] to it[3] }
     }
     Box(modifier.background(photoBackground).clipToBounds().onSizeChanged { surfaceSize = it }) {
         if (!fallback) {

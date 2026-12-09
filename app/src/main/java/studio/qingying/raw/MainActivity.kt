@@ -68,6 +68,7 @@ private fun Studio(model: EditorModel) {
     val tiffExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/tiff")) { uri ->
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
+    var cropping by rememberSaveable { mutableStateOf(false) }
     var showBuildInfo by rememberSaveable { mutableStateOf(false) }
     var showExport by rememberSaveable { mutableStateOf(false) }
     var showWatermark by rememberSaveable { mutableStateOf(false) }
@@ -84,9 +85,26 @@ private fun Studio(model: EditorModel) {
     val photo = model.currentPhoto
     val context = LocalContext.current
     fun select(page: Int) {
+        if (page == 5 && !editing) {
+            model.finishEdit()
+            cropping = true
+            return
+        }
         focused = null
         editing = true
         model.selectTool(page)
+    }
+    if (inEditor && cropping && frame != null) {
+        val committed = remember(frame) { model.edits }
+        CropWorkspace(frame, committed, close = { cropping = false }) { next ->
+            if (next != committed) {
+                model.update(next)
+                model.finishEdit()
+                model.navigation.fit()
+            }
+            cropping = false
+        }
+        return
     }
     BackHandler(inEditor) {
         when {
