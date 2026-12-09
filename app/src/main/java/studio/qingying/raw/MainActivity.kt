@@ -76,6 +76,7 @@ private fun Studio(model: EditorModel) {
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
     var cropEntry by remember { mutableStateOf<Pair<Proxy, Edits>?>(null) }
+    var showRenderLab by remember { mutableStateOf(false) }
     var showBuildInfo by rememberSaveable { mutableStateOf(false) }
     var showExport by rememberSaveable { mutableStateOf(false) }
     var showWatermark by rememberSaveable { mutableStateOf(false) }
@@ -180,6 +181,10 @@ private fun Studio(model: EditorModel) {
                                 watermarkFromExport = false
                                 showWatermark = true
                             })
+                            if (renderLabEnabled) DropdownMenuItem(text = { Text("RenderLab") }, onClick = {
+                                more = false
+                                showRenderLab = true
+                            })
                             DropdownMenuItem(text = { Text("构建信息") }, onClick = { more = false; showBuildInfo = true })
                             DropdownMenuItem(text = { Text("自动选项") }, onClick = { more = false; select(0) })
                             DropdownMenuItem(text = { Text("修复") }, onClick = { more = false; select(9) })
@@ -222,6 +227,7 @@ private fun Studio(model: EditorModel) {
             }
         }
     }
+    if (showRenderLab && frame != null) RenderLab(frame, model.edits) { showRenderLab = false }
     if (showBuildInfo) AlertDialog(
         onDismissRequest = { showBuildInfo = false },
         title = { Text("构建信息") },
