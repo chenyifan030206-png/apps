@@ -120,7 +120,7 @@ internal class PhotoNavigation {
 
 @Composable
 internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, modifier: Modifier,
-                           displayRegion: (IntSize) -> CanvasRegion, onCanvasTap: () -> Unit) {
+                           displayRegion: (IntSize) -> CanvasRegion, covered: Boolean, onCanvasTap: () -> Unit) {
     val edits = model.previewOverride ?: model.edits
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -142,7 +142,11 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
     val before = original || holding
     val coverageLayer = edits.masks.find { it.id == model.overlayMask && it.shapes.none { shape -> shape.type.repair } }
         ?.copy(opacity = 1f, controls = emptyMap(), visible = true)
-    val coverageEdits = coverageLayer?.let { edits.copy(pro = Pros(), masks = listOf(it)) }
+    val coverageEdits = coverageLayer?.let { layer ->
+        val samplesColor = layer.shapes.any { it.type == ShapeType.Luminance || it.type == ShapeType.Color }
+        if (samplesColor) edits.copy(pro = Pros(), masks = listOf(layer))
+        else Edits(crop = edits.crop, geometry = edits.geometry, masks = listOf(layer))
+    }
     val coverage by produceState<Bitmap?>(null, frame, coverageEdits) {
         value = null
         val snapshot = coverageEdits ?: return@produceState
@@ -174,7 +178,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 GpuPreview(it, { detailOnGpu = it }) { fallback = true }.also { view -> surface = view }
             }, update = {
                 val window = currentRegion(surfaceSize)
-                if (displayOnGpu || (if (before) neutral == null else bitmap == null)) editorTrace("qy.viewport_update") {
+                if (!covered && (displayOnGpu || (if (before) neutral == null else bitmap == null))) editorTrace("qy.viewport_update") {
                     it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop, geometry = edits.geometry)
                     else if (displayOnGpu) edits else lastGpuEdits, navigation.zoom, navigation.pan.x, navigation.pan.y, window)
                 }
@@ -333,7 +337,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             val region = currentRegion(surfaceSize)
             if (region.width > 1 && region.height > 1) {
                 val detailEdits = if (before) Edits(crop = edits.crop, geometry = edits.geometry) else edits
-                DetailTiles(source, detailEdits, navigation, region, !before && tool == null, Modifier.fillMaxSize())
+                DetailTiles(source, detailEdits, navigation, region, before, !before && tool == null, Modifier.fillMaxSize())
             }
         }
         if (showCoverage) coverage?.let { mask ->

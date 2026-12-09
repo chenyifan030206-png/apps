@@ -17,20 +17,13 @@ namespace {
 using namespace rawstudio;
 constexpr int proxy_edge = 1400;
 
-class NativeTrace {
-public:
-    explicit NativeTrace(const char* name) : enabled_(ATrace_isEnabled()) {
-        if (enabled_) ATrace_beginSection(name);
-    }
-    ~NativeTrace() { if (enabled_) ATrace_endSection(); }
-private:
-    bool enabled_;
-};
-
 class RawFrame {
 public:
-    explicit RawFrame(const char* path, bool proxy) {
-        check(raw_.open_file(path));
+    explicit RawFrame(const char* path, bool proxy, ExportControl* control = nullptr) {
+        if (control) raw_.set_progress_handler([](void* data, LibRaw_progress, int, int) {
+            return static_cast<ExportControl*>(data)->cancelled.load(std::memory_order_relaxed) ? 1 : 0;
+        }, control);
+        { const NativeTrace trace("qy.export.source_open"); check(raw_.open_file(path)); }
         const auto& image = raw_.imgdata;
         if (!image.idata.raw_count) throw std::runtime_error("无法识别或解码相机 RAW");
         check_size(image.sizes.raw_width, image.sizes.raw_height);
@@ -55,8 +48,9 @@ public:
             params.cropbox[2] = inset.cwidth;
             params.cropbox[3] = inset.cheight;
         }
-        check(raw_.unpack());
-        check(raw_.dcraw_process());
+        { const NativeTrace trace("qy.export.raw_unpack"); check(raw_.unpack()); }
+        { const NativeTrace trace("qy.export.raw_develop"); check(raw_.dcraw_process()); }
+        if (control) raw_.set_progress_handler(nullptr, nullptr);
         auto& s = image.sizes;
         source_width_ = s.width;
         source_height_ = s.height;
@@ -189,16 +183,32 @@ struct PreviewFrame {
 };
 
 template<class Image>
-jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int codec, int quality) {
+jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int fd, int codec, int quality, int workers, ExportControl* control) {
+    const NativeTrace trace("qy.export.encoder");
+    ExportRowTimings timings;
+    if (control) {
+        control->total.store(image.crop.h);
+        control->phase.store(1);
+    }
     bool ok = false;
     if (codec == 2) {
-        ok = write_tiff(image, path);
+        ok = write_tiff(image, path, fd, timings, workers, control);
     } else {
         using File = std::unique_ptr<FILE, decltype(&fclose)>;
-        File out(std::fopen(path, "wb"), fclose);
+        File out(nullptr, fclose);
+        if (fd < 0) out.reset(std::fopen(path, "wb"));
+        else {
+            const int writer = dup(fd);
+            if (writer >= 0) {
+                out.reset(fdopen(writer, "wb"));
+                if (!out) close(writer);
+            }
+        }
         if (!out) throw std::runtime_error("无法创建导出文件");
-        ok = (codec == 0 ? write_jpeg(image, out.get(), quality) : write_png(image, out.get()))
-            && std::fflush(out.get()) == 0;
+        ok = codec == 0 ? write_jpeg(image, out.get(), quality, timings, workers, control)
+            : write_png(image, out.get(), timings, workers, control);
+        const NativeTrace write("qy.export.write_close");
+        ok = (std::fclose(out.release()) == 0) && ok;
     }
     if (!ok) throw std::runtime_error("导出文件写入失败");
     const jint dimensions[]{image.crop.w, image.crop.h};
@@ -207,11 +217,34 @@ jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int co
     return result;
 }
 template<class Frame>
-jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, const Parameters& edits,
-                       int codec, int quality, const WatermarkInput* mark) {
-    const OutputImage<Frame> image(frame, edits);
-    if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality);
-    return encode_frame(env, image, path, codec, quality);
+jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, int fd, const Parameters& edits,
+                       int codec, int quality, jobject builder, int workers, ExportControl* control) {
+    const auto image = [&] {
+        const NativeTrace trace("qy.export.base_prepare");
+        return OutputImage<Frame>(frame, edits, false, true);
+    }();
+    if (builder) {
+        const auto layout = [&] {
+            const NativeTrace trace("qy.export.watermark_layout");
+            const auto type = env->GetObjectClass(builder);
+            const auto make = env->GetMethodID(type, "build", "(II)Landroid/graphics/Bitmap;");
+            const auto packet = env->GetMethodID(type, "packet", "()[F");
+            if (!make || !packet) throw std::runtime_error("无法创建水印");
+            const auto stamp = env->CallObjectMethod(builder, make, image.crop.w, image.crop.h);
+            if (env->ExceptionCheck()) throw std::runtime_error("无法创建水印");
+            const auto coordinates = static_cast<jfloatArray>(env->CallObjectMethod(builder, packet));
+            if (env->ExceptionCheck()) throw std::runtime_error("无法读取水印布局");
+            return std::pair{stamp, copy_floats(env, coordinates)};
+        }();
+        const auto& coordinates = layout.second;
+        if (coordinates.size() != 9 || coordinates[7] <= 0.f || coordinates[8] <= 0.f ||
+            std::any_of(coordinates.begin(), coordinates.end(), [](float x) { return !std::isfinite(x); }) ||
+            coordinates[0] < 0.f || coordinates[0] > .15f || coordinates[1] < 0.f || coordinates[1] > .6f)
+            throw std::runtime_error("水印布局无效");
+        const BitmapFrame stamp(env, layout.first);
+        return encode_frame(env, WatermarkedImage(image, WatermarkInput{stamp, coordinates}), path, fd, codec, quality, workers, control);
+    }
+    return encode_frame(env, image, path, fd, codec, quality, workers, control);
 }
 } // namespace
 
@@ -296,38 +329,65 @@ extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
         jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
         jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro, jint destination_space,
-        jobject stamp, jfloatArray layout) {
+        jobject watermark, jint workers, jlong task, jint raster_fd, jint output_fd) {
     return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
         const Parameters edits{ev, warmth, tint, contrast, shadows, highlights, crop, copy_floats(env,pro),
             std::clamp(int(destination_space),0,2)};
         if (codec < 0 || codec > 2) throw std::runtime_error("未知的导出格式");
-        std::optional<BitmapFrame> stamp_frame;
-        std::optional<WatermarkInput> mark;
-        auto coordinates = copy_floats(env, layout);
-        if (stamp) {
-            if (coordinates.size() != 9 || coordinates[7] <= 0.f || coordinates[8] <= 0.f ||
-                std::any_of(coordinates.begin(), coordinates.end(), [](float x) { return !std::isfinite(x); }) ||
-                coordinates[0] < 0.f || coordinates[0] > .15f || coordinates[1] < 0.f || coordinates[1] > .6f)
-                throw std::runtime_error("水印布局无效");
-            stamp_frame.emplace(env, stamp);
-            mark.emplace(WatermarkInput{*stamp_frame, coordinates});
+        auto* control = reinterpret_cast<ExportControl*>(task);
+        const int parallel = std::clamp(int(workers), 0, 4);
+        if (raster_fd >= 0) {
+            std::optional<MappedTileRaster> mapped;
+            try {
+                const NativeTrace trace("qy.export.full_source_map");
+                const std::string descriptor = "/proc/self/fd/" + std::to_string(raster_fd);
+                mapped.emplace(descriptor.c_str());
+                if (mapped->scene_referred != (kind == 0)) mapped.reset();
+            } catch (const std::runtime_error&) {
+                mapped.reset();
+            }
+            if (mapped) {
+                return export_frame(env, *mapped, output.get(), output_fd, edits, codec, quality, watermark, parallel, control);
+            }
+            return env->NewIntArray(0);
         }
-        const auto* watermark = mark ? &*mark : nullptr;
         switch (kind) {
-            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality, watermark);
-            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality, watermark);
-            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality, watermark);
-            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality, watermark);
+            case 0: return export_frame(env, RawFrame(input.get(), false, control), output.get(), output_fd, edits, codec, quality, watermark, parallel, control);
+            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), output_fd, edits, codec, quality, watermark, parallel, control);
+            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), output_fd, edits, codec, quality, watermark, 0, control);
+            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), output_fd, edits, codec, quality, watermark, 0, control);
             case 4:
-            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality, watermark);
-            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality, watermark);
+            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), output_fd, edits, codec, quality, watermark, 0, control);
+            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), output_fd, edits, codec, quality, watermark, 0, control);
             default: throw std::runtime_error("未知的源照片格式");
         }
     });
 }
 
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_studio_qingying_raw_NativeRaw_createExportTask(JNIEnv* env, jobject) {
+    return guarded<jlong>(env, [] { return reinterpret_cast<jlong>(new ExportControl); });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_cancelExportTask(JNIEnv*, jobject, jlong task) {
+    reinterpret_cast<ExportControl*>(task)->cancelled.store(true);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_closeExportTask(JNIEnv*, jobject, jlong task) {
+    delete reinterpret_cast<ExportControl*>(task);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_studio_qingying_raw_NativeRaw_exportProgress(JNIEnv*, jobject, jlong task) {
+    const auto& control = *reinterpret_cast<ExportControl*>(task);
+    if (control.phase.load() == 0) return -1;
+    return jint(100LL * control.completed.load() / std::max(1, control.total.load()));
+}
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_studio_qingying_raw_NativeRaw_createPreviewSource(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
@@ -417,39 +477,59 @@ Java_studio_qingying_raw_NativeRaw_buildTileStore(JNIEnv* env, jobject, jstring 
     });
 }
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_studio_qingying_raw_NativeRaw_renderTile(JNIEnv* env, jobject, jstring path, jobject bitmap,
+extern "C" JNIEXPORT jlong JNICALL
+Java_studio_qingying_raw_NativeRaw_openTileRaster(JNIEnv* env, jobject, jstring path) {
+    return guarded<jlong>(env, [&] {
+        const NativeTrace trace("qy.tile.source_map");
+        const Utf input(env, path);
+        return reinterpret_cast<jlong>(new MappedTileRaster(input.get()));
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_closeTileRaster(JNIEnv*, jobject, jlong source) {
+    delete reinterpret_cast<MappedTileRaster*>(source);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_studio_qingying_raw_NativeRaw_renderTile(JNIEnv* env, jobject, jlong source, jobject bitmap, jobject target,
         jint left, jint top, jint width, jint height, jint crop, jfloatArray basic, jfloatArray pro,
         jobject signal) {
-    return guarded<jintArray>(env, [&]() -> jintArray {
+    return guarded<jboolean>(env, [&] {
         const NativeTrace trace("qy.tile.develop");
         const auto is_cancelled = env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z");
         const auto cancelled = [&] { return env->CallBooleanMethod(signal, is_cancelled); };
         const auto values = copy_floats(env, basic);
         if (values.size() != 6 || width <= 0 || width > 512 || height <= 0 || height > 512)
             throw std::runtime_error("无效的原图分块尺寸或参数");
+        AndroidBitmapInfo info{};
+        if (AndroidBitmap_getInfo(env, target, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || int(info.width) != width || int(info.height) != height)
+            throw std::runtime_error("无效的分块输出缓冲");
+        void* pixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, target, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
+            throw std::runtime_error("无法锁定分块输出缓冲");
+        const auto unlock = [&](void*) { AndroidBitmap_unlockPixels(env, target); };
+        const std::unique_ptr<void, decltype(unlock)> destination(pixels, unlock);
         const Parameters edits{values[0],values[1],values[2],values[3],values[4],values[5],crop,copy_floats(env,pro)};
-        const auto render = [&](const auto& frame) -> jintArray {
+        const auto render = [&](const auto& frame) {
             const OutputImage output(frame, edits, false);
             if (left < 0 || top < 0 || left > output.crop.w - width || top > output.crop.h - height)
                 throw std::runtime_error("原图分块超出照片边界");
-            std::vector<jint> pixels(size_t(width) * height);
             for (int y = 0; y < height; ++y) {
-                if ((y & 15) == 0 && cancelled()) return nullptr;
+                if ((y & 15) == 0 && cancelled()) return false;
+                auto* row = static_cast<uint8_t*>(pixels) + size_t(y) * info.stride;
                 for (int x = 0; x < width; ++x) {
                     const auto px = output.pixel(left + x, top + y);
                     const auto rgb = preview_over_white(px.rgb, px.alpha);
-                    pixels[size_t(y) * width + x] = static_cast<jint>(
-                        0xff000000u | (encode(rgb[0]) << 16) | (encode(rgb[1]) << 8) | encode(rgb[2]));
+                    for (int c = 0; c < 3; ++c) row[4 * x + c] = uint8_t(encode(rgb[c]));
+                    row[4 * x + 3] = 255;
                 }
             }
-            if (cancelled()) return nullptr;
-            const auto array = env->NewIntArray(jsize(pixels.size()));
-            if (array) env->SetIntArrayRegion(array, 0, jsize(pixels.size()), pixels.data());
-            return array;
+            return !cancelled();
         };
-        if (bitmap) return render(BitmapFrame(env, bitmap));
-        const Utf input(env, path);
-        return render(MappedTileRaster(input.get()));
+        if (bitmap) return jboolean(render(BitmapFrame(env, bitmap)));
+        if (!source) throw std::runtime_error("原图分块源已关闭");
+        return jboolean(render(*reinterpret_cast<const MappedTileRaster*>(source)));
     });
 }

@@ -39,7 +39,8 @@ internal const val CROP_WORKSPACE_TOOL = -1
 @Composable
 internal fun EditorWorkspace(
     frame: Proxy, model: EditorModel, original: Boolean, editing: Boolean, focused: String?,
-    select: (Int) -> Unit, focus: (String?) -> Unit, close: () -> Unit, watermark: () -> Unit, modifier: Modifier
+    select: (Int) -> Unit, focus: (String?) -> Unit, close: () -> Unit, watermark: () -> Unit, modifier: Modifier,
+    covered: Boolean
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -89,7 +90,7 @@ internal fun EditorWorkspace(
                 CanvasRegion(0f, 0f,
                     (size.width - if (wide) taken else 0f).coerceAtLeast(1f),
                     (size.height - if (wide) 0f else taken).coerceAtLeast(1f))
-            }, onCanvasTap = {
+            }, covered = covered, onCanvasTap = {
                 if (!editing) hidden = !hidden
             })
         }

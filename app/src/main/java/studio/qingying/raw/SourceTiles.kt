@@ -6,6 +6,7 @@ import android.graphics.BitmapRegionDecoder
 import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -13,18 +14,35 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val TILE_EDGE = 512
 private const val DiskBudget = 1024L * 1024 * 1024
 private val rasterGenerationLock = Any()
+
+internal fun openExistingFullSource(photo: PhotoFile, cacheDirectory: File, signal: CancellationSignal): ParcelFileDescriptor? {
+    val directory = File(cacheDirectory, "native-tiles")
+    if (directory.listFiles().orEmpty().none { it.name.startsWith("fp32-v1-") && it.extension == "bin" }) return null
+    val file = File(directory, "fp32-v1-${photo.fingerprint(signal)}.bin")
+    // The open descriptor pins the raster even if a background job evicts its directory entry.
+    val descriptor = try {
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    } catch (_: java.io.FileNotFoundException) {
+        return null
+    }
+    file.setLastModified(System.currentTimeMillis())
+    return descriptor
+}
 private val tileWorkers = Executors.newFixedThreadPool(2) { task ->
     Thread({
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
         task.run()
     }, "qingying-detail")
+}
+
+internal fun closeTileSession(session: SourceSession) {
+    tileWorkers.execute(session::close)
 }
 
 internal suspend fun <Result> tileWork(action: (CancellationSignal) -> Result): Result =
@@ -43,23 +61,14 @@ internal data class SourceSession(
     val originalHeight: Int,
     val orientation: Int,
     val provider: NativeTileProvider
-) {
+) : AutoCloseable {
+    override fun close() = provider.close()
     val workingColorSpace: String get() = "Linear Rec.2020"
 
     companion object {
         private val sequence = AtomicLong()
         fun open(photo: PhotoFile, cacheDirectory: File, signal: CancellationSignal): SourceSession {
-            val mark = MessageDigest.getInstance("SHA-256")
-            photo.file.inputStream().buffered().use { input ->
-                val buffer = ByteArray(128 * 1024)
-                while (true) {
-                    signal.throwIfCanceled()
-                    val size = input.read(buffer)
-                    if (size < 0) break
-                    mark.update(buffer, 0, size)
-                }
-            }
-            val fingerprint = mark.digest().joinToString("") { "%02x".format(it) }
+            val fingerprint = photo.fingerprint(signal)
             val orientation = runCatching {
                 ExifInterface(photo.file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
             }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
@@ -84,8 +93,43 @@ internal class NativeTileProvider private constructor(
     private val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
 
     private var fullProvider: NativeTileProvider? = null
+    private var regionDecoder: BitmapRegionDecoder? = null
+    private var rasterHandle = 0L
+    private var readers = 0
+    private var closed = false
+
+    fun close() {
+        synchronized(this) {
+            closed = true
+            if (readers == 0) release()
+        }
+    }
+
+    private fun release() {
+        fullProvider?.close()
+        fullProvider = null
+        regionDecoder?.recycle()
+        regionDecoder = null
+        if (rasterHandle != 0L) NativeRaw.closeTileRaster(rasterHandle)
+        rasterHandle = 0
+    }
 
     fun render(area: TileArea, edits: Edits, signal: CancellationSignal): Bitmap {
+        synchronized(this) {
+            signal.throwIfCanceled()
+            check(!closed)
+            readers++
+        }
+        try {
+            return renderTile(area, edits, signal)
+        } finally {
+            synchronized(this) {
+                if (--readers == 0 && closed) release()
+            }
+        }
+    }
+
+    private fun renderTile(area: TileArea, edits: Edits, signal: CancellationSignal): Bitmap {
         if (cacheFile == null && !edits.supportsJpegRegion()) {
             val full = synchronized(this) {
                 fullProvider ?: checkNotNull(loadFull)(signal).also { fullProvider = it }
@@ -94,32 +138,43 @@ internal class NativeTileProvider private constructor(
         }
         val basic = floatArrayOf(edits.ev, edits.warmth, edits.tint, edits.contrast, edits.shadows, edits.highlights)
         val packet = edits.rendererPacket()
-        val pixels = if (cacheFile != null) {
-            NativeRaw.renderTile(cacheFile.absolutePath, null, area.x, area.y, area.width, area.height,
-                edits.crop, basic, packet, signal)
-        } else {
-            editorTrace("qy.tile.region_decode") {
-                (BitmapRegionDecoder.newInstance(photo.file.absolutePath, false)
-                    ?: throw IOException("无法打开 JPEG 区域解码器")).let { decoder ->
-                    try {
-                        val bitmap = decoder.decodeRegion(Rect(area.x, area.y, area.x + area.width, area.y + area.height),
+        val target = Bitmap.createBitmap(area.width, area.height, Bitmap.Config.ARGB_8888).apply { setHasAlpha(false) }
+        try {
+            val rendered = if (cacheFile != null) {
+                val raster = synchronized(this) {
+                    if (rasterHandle == 0L) rasterHandle = NativeRaw.openTileRaster(cacheFile.absolutePath)
+                    rasterHandle
+                }
+                NativeRaw.renderTile(raster, null, target, area.x, area.y, area.width, area.height,
+                    edits.crop, basic, packet, signal)
+            } else {
+                val decoder = synchronized(this) {
+                    regionDecoder ?: (BitmapRegionDecoder.newInstance(photo.file.absolutePath, false)
+                        ?: throw IOException("无法打开 JPEG 区域解码器")).also { regionDecoder = it }
+                }
+                val bitmap = editorTrace("qy.tile.region_decode") {
+                    synchronized(decoder) {
+                        signal.throwIfCanceled()
+                        decoder.decodeRegion(Rect(area.x, area.y, area.x + area.width, area.y + area.height),
                             BitmapFactory.Options().apply {
                                 inPreferredConfig = Bitmap.Config.ARGB_8888
                                 inPreferredColorSpace = extendedSrgb
                             }) ?: throw IOException("JPEG 区域解码失败")
-                        try {
-                            NativeRaw.renderTile("", bitmap, 0, 0, area.width, area.height, 0, basic, packet, signal)
-                        } finally {
-                            bitmap.recycle()
-                        }
-                    } finally {
-                        decoder.recycle()
                     }
                 }
+                try {
+                    NativeRaw.renderTile(0, bitmap, target, 0, 0, area.width, area.height, 0, basic, packet, signal)
+                } finally {
+                    bitmap.recycle()
+                }
             }
+            signal.throwIfCanceled()
+            if (!rendered) throw IOException("无法显影原图细节")
+            return target
+        } catch (error: Throwable) {
+            target.recycle()
+            throw error
         }
-        signal.throwIfCanceled()
-        return Bitmap.createBitmap(checkNotNull(pixels), area.width, area.height, Bitmap.Config.ARGB_8888)
     }
 
     companion object {

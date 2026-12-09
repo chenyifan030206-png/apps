@@ -152,18 +152,33 @@ public:
     int turns() const { return int(g[1])&3; }
     bool transform() const { return g[0]!=0.f || turns() || g[2] || g[3] || g[8] || g[9] || g[10]; }
 
-    std::array<float,2> source(float u,float v,float w,float h) const {
-        const int t=turns();
-        const float ow=t%2?h:w, oh=t%2?w:h;
-        const float xx=u-.5f, yy=v-.5f;
-        const float a=g[0]*.01745329252f, ca=std::cos(a), sa=std::sin(a);
-        const float zoom=1.f+std::abs(g[8])*.38f+std::abs(g[9])*.38f+std::max(0.f,g[10])*.45f;
-        const float radial=1.f+g[10]*(xx*xx+yy*yy)*1.6f;
-        const float plane=std::max(.4f,1.f+g[8]*xx*.6f+g[9]*yy*.6f);
-        const float z=std::max(std::abs(ca)+std::abs(sa)*oh/ow,std::abs(ca)+std::abs(sa)*ow/oh)*zoom*plane;
-        const float x=(ca*xx*ow+sa*yy*oh)*radial/z, y=(-sa*xx*ow+ca*yy*oh)*radial/z;
-        const float rx=t==1?y:t==2?-x:t==3?-y:x, ry=t==1?-x:t==2?-y:t==3?x:y;
-        return { w*.5f+(g[2]>.5f?-rx:rx)-.5f, h*.5f+(g[3]>.5f?-ry:ry)-.5f };
+    struct SourceTransform {
+        int turns;
+        bool flip_x, flip_y;
+        float width, height, output_width, output_height;
+        float cosine, sine, scale, perspective_x, perspective_y, distortion;
+
+        std::array<float,2> at(float u, float v) const {
+            const float xx = u - .5f, yy = v - .5f;
+            const float radial = 1.f + distortion * (xx * xx + yy * yy) * 1.6f;
+            const float plane = std::max(.4f, 1.f + perspective_x * xx * .6f + perspective_y * yy * .6f);
+            const float z = scale * plane;
+            const float x = (cosine * xx * output_width + sine * yy * output_height) * radial / z;
+            const float y = (-sine * xx * output_width + cosine * yy * output_height) * radial / z;
+            const float rx = turns == 1 ? y : turns == 2 ? -x : turns == 3 ? -y : x;
+            const float ry = turns == 1 ? -x : turns == 2 ? -y : turns == 3 ? x : y;
+            return {width * .5f + (flip_x ? -rx : rx) - .5f, height * .5f + (flip_y ? -ry : ry) - .5f};
+        }
+    };
+
+    SourceTransform prepare_source(float w, float h) const {
+        const int t = turns();
+        const float ow = t % 2 ? h : w, oh = t % 2 ? w : h;
+        const float angle = g[0] * .01745329252f, ca = std::cos(angle), sa = std::sin(angle);
+        const float zoom = 1.f + std::abs(g[8]) * .38f + std::abs(g[9]) * .38f + std::max(0.f, g[10]) * .45f;
+        const float scale = std::max(std::abs(ca) + std::abs(sa) * oh / ow,
+                                     std::abs(ca) + std::abs(sa) * ow / oh) * zoom;
+        return {t, g[2] > .5f, g[3] > .5f, w, h, ow, oh, ca, sa, scale, g[8], g[9], g[10]};
     }
 
     float overlay_coverage(int x, int y, int w, int h, const Rgb& original) const {

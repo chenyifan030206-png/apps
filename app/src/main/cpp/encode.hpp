@@ -1,4 +1,6 @@
 #pragma once
+
+#include "export_rows.hpp"
 #include <cstdio>
 #include <jpeglib.h>
 #include <png.h>
@@ -93,13 +95,15 @@ inline Crop plane_crop(Crop plane, const std::array<float,4>& edges) {
 template<class Frame>
 class OutputImage {
 public:
-    OutputImage(const Frame& frame, const Parameters& edits, bool cache_preview_samples = false)
+    OutputImage(const Frame& frame, const Parameters& edits, bool cache_preview_samples = false, bool cache_export_samples = false)
         : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
           local_(edits.pro), source_(custom_crop(centered_crop(frame.width, frame.height, edits.crop),local_)),
-          plane_(rotate_bounds(source_,local_.turns())), exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
+          plane_(rotate_bounds(source_,local_.turns())), transform_(local_.prepare_source(source_.w,source_.h)), exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
           limit_gamut_(edits.destination == 0 || processor_.active() || local_.has_layers()),
-          samples_(cache_preview_samples && !transformed_ && (processor_.samples_neighbors() || local_.samples_neighbors())
+          samples_((cache_preview_samples || cache_export_samples) && !transformed_ &&
+                   (processor_.samples_neighbors() || local_.samples_neighbors())
               ? size_t(frame.width) * std::min(frame.height, cache_rows) : 0),
+          spatial_samples_(cache_export_samples && transformed_ ? sample_block_count * sample_block_area : 0),
           crop(plane_crop(plane_,local_.output_crop)), alpha(frame.has_alpha), destination(edits.destination) {}
     Pixel pixel(int x, int y) const {
         const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
@@ -130,16 +134,20 @@ private:
     professional::Processor processor_;
     local_edits::Edits local_;
     const Crop source_, plane_;
+    const local_edits::Edits::SourceTransform transform_;
     const float exponent_;
     const bool transformed_, limit_gamut_;
     // Preview scanlines revisit the same source pixels for neighborhood effects.
     static constexpr int cache_rows = 64;
-    struct Sample { Pixel pixel{}; int row = -1; };
-    mutable std::vector<Sample> samples_;
+    static constexpr int sample_block_edge = 16;
+    static constexpr int sample_block_area = sample_block_edge * sample_block_edge;
+    static constexpr int sample_block_count = 512;
+    struct Sample { Pixel pixel{}; int address = -1; };
+    mutable std::vector<Sample> samples_, spatial_samples_;
 
     Pixel original_pixel(int x, int y, float& fx, float& fy) const {
         const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
-        const auto mapped=transformed_?local_.source(u,v,source_.w,source_.h):
+        const auto mapped=transformed_?transform_.at(u,v):
             std::array<float,2>{float(x+crop.x),float(y+crop.y)};
         fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
         fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
@@ -164,12 +172,20 @@ private:
     }
 
     Pixel base_pixel(int x, int y) const {
-        Sample* cached = samples_.empty() ? nullptr : &samples_[size_t(y % cache_rows) * frame_.width + x];
-        if (cached && cached->row == y) return cached->pixel;
+        Sample* cached = nullptr;
+        const int address = y * frame_.width + x;
+        if (!samples_.empty()) {
+            cached = &samples_[size_t(y % cache_rows) * frame_.width + x];
+        } else if (!spatial_samples_.empty()) {
+            const int block = (x / sample_block_edge + 241 * (y / sample_block_edge)) % sample_block_count;
+            cached = &spatial_samples_[size_t(block) * sample_block_area
+                + (y % sample_block_edge) * sample_block_edge + x % sample_block_edge];
+        }
+        if (cached && cached->address == address) return cached->pixel;
         auto p = frame_.pixel(x, y);
         p.rgb = display_linear_with_exponent(multiply(matrix_, p.rgb), exponent_, edits_.shadows,
             edits_.highlights, frame_.scene_referred, limit_gamut_);
-        if (cached) *cached = {p, y};
+        if (cached) *cached = {p, address};
         return p;
     }
 public:
@@ -190,7 +206,7 @@ struct WatermarkInput {
 
 template<class Image>
 class WatermarkedImage {
-    const Image& base_;
+    const Image base_;
     const BitmapFrame& stamp_;
     const int border_, footer_;
     const Rgb background_;
@@ -248,9 +264,16 @@ public:
 };
 
 template<class Image>
-bool write_jpeg(const Image& image, FILE* file, int quality) {
+bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& timing, int workers, ExportControl* control) {
     const auto& crop = image.crop;
-    std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
+    auto rows = export_rows<JSAMPLE>(image, 3, workers, timing, control, [](const Image& frame, int y, JSAMPLE* row) {
+        for (int x = 0; x < frame.crop.w; ++x) {
+            const auto p = frame.pixel(x, y);
+            const auto rgb = preview_over_white(p.rgb, p.alpha);
+            for (int c = 0; c < 3; ++c)
+                row[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c], frame.destination) * 255.f));
+        }
+    });
     const auto& profile = output_profile(image.destination);
     auto codec = std::make_unique<jpeg_compress_struct>();
     JpegError error{};
@@ -271,13 +294,18 @@ bool write_jpeg(const Image& image, FILE* file, int quality) {
     jpeg_start_compress(codec.get(), TRUE);
     jpeg_write_icc_profile(codec.get(), profile.data(), unsigned(profile.size()));
     while (codec->next_scanline < codec->image_height) {
-        for (int x = 0; x < crop.w; ++x) {
-            const auto p = image.pixel(x, int(codec->next_scanline));
-            const auto rgb = preview_over_white(p.rgb, p.alpha);
-            for (int c = 0; c < 3; ++c) pixels[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c],image.destination)*255.f));
+        JSAMPROW row = rows.row(int(codec->next_scanline));
+        if (!row) {
+            jpeg_destroy_compress(codec.get());
+            return false;
         }
-        JSAMPROW row = pixels.data();
-        jpeg_write_scanlines(codec.get(), &row, 1);
+        const auto start = ExportRowTimings::Clock::now();
+        if (jpeg_write_scanlines(codec.get(), &row, 1) != 1) {
+            jpeg_destroy_compress(codec.get());
+            return false;
+        }
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(int(codec->next_scanline));
     }
     jpeg_finish_compress(codec.get());
     jpeg_destroy_compress(codec.get());
@@ -285,10 +313,19 @@ bool write_jpeg(const Image& image, FILE* file, int quality) {
 }
 
 template<class Image>
-bool write_png(const Image& image, FILE* file) {
+bool write_png(const Image& image, FILE* file, ExportRowTimings& timing, int workers, ExportControl* control) {
     const auto& crop = image.crop;
     const int channels = image.alpha ? 4 : 3;
-    std::vector<uint8_t> row(size_t(crop.w) * channels);
+    auto rows = export_rows<uint8_t>(image, channels, workers, timing, control,
+        [channels](const Image& frame, int y, uint8_t* row) {
+            for (int x = 0; x < frame.crop.w; ++x) {
+                auto* color = row + size_t(x) * channels;
+                const auto p = frame.pixel(x, y);
+                for (int c = 0; c < 3; ++c)
+                    color[c] = uint8_t(std::lround(export_transfer(p.rgb[c], frame.destination) * 255.f));
+                if (frame.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
+            }
+        });
     auto png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png) return false;
     auto info = png_create_info_struct(png);
@@ -306,13 +343,15 @@ bool write_png(const Image& image, FILE* file) {
     }
     png_write_info(png, info);
     for (int y = 0; y < crop.h; ++y) {
-        for (int x = 0; x < crop.w; ++x) {
-            auto* color = row.data() + size_t(x) * channels;
-            const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = uint8_t(std::lround(export_transfer(p.rgb[c],image.destination)*255.f));
-            if (image.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
+        auto* row = rows.row(y);
+        if (!row) {
+            png_destroy_write_struct(&png, &info);
+            return false;
         }
-        png_write_row(png, row.data());
+        const auto start = ExportRowTimings::Clock::now();
+        png_write_row(png, row);
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(y + 1);
     }
     png_write_end(png, info);
     png_destroy_write_struct(&png, &info);
@@ -320,8 +359,8 @@ bool write_png(const Image& image, FILE* file) {
 }
 
 template<class Image>
-bool write_tiff(const Image& image, const char* path) {
-    const auto file = open_tiff(path, "w");
+bool write_tiff(const Image& image, const char* path, int fd, ExportRowTimings& timing, int workers, ExportControl* control) {
+    const auto file = open_output_tiff(path, fd);
     if (!file) return false;
     auto* tiff = file.get();
     const auto& crop = image.crop;
@@ -341,15 +380,25 @@ bool write_tiff(const Image& image, const char* path) {
         return false;
     uint16_t extra = EXTRASAMPLE_UNASSALPHA;
     if (image.alpha && !TIFFSetField(tiff, TIFFTAG_EXTRASAMPLES, 1, &extra)) return false;
-    std::vector<uint16_t> row(size_t(crop.w) * channels);
+    auto rows = export_rows<uint16_t>(image, channels, workers, timing, control,
+        [channels](const Image& frame, int y, uint16_t* row) {
+            for (int x = 0; x < frame.crop.w; ++x) {
+                auto* color = row + size_t(x) * channels;
+                const auto p = frame.pixel(x, y);
+                for (int c = 0; c < 3; ++c)
+                    color[c] = uint16_t(std::lround(export_transfer(p.rgb[c], frame.destination) * 65535.f));
+                if (frame.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
+            }
+        });
     for (int y = 0; y < crop.h; ++y) {
-        for (int x = 0; x < crop.w; ++x) {
-            auto* color = row.data() + size_t(x) * channels;
-            const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = uint16_t(std::lround(export_transfer(p.rgb[c],image.destination) * 65535.f));
-            if (image.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
+        auto* row = rows.row(y);
+        if (!row) {
+            return false;
         }
-        if (TIFFWriteScanline(tiff, row.data(), y, 0) < 0) return false;
+        const auto start = ExportRowTimings::Clock::now();
+        if (TIFFWriteScanline(tiff, row, y, 0) < 0) return false;
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(y + 1);
     }
     return TIFFWriteDirectory(tiff) && TIFFFlush(tiff);
 }

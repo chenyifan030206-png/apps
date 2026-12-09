@@ -83,7 +83,9 @@ def open_editor(dev, photo, route=None):
     time.sleep(1.2)
     dev.click(photo)
     if route:
-        dev.click("历史")
+        if not dev.click("历史", required=False):
+            dev.click("⋯")
+            dev.click("历史")
         dev.click("重置编辑")
     dev.click("自动")
     dev.click("编辑", required=False)

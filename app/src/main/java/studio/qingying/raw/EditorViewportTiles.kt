@@ -63,7 +63,7 @@ internal data class DetailFrameKey(
 @Composable
 internal fun DetailTiles(
     photo: PhotoFile, edits: Edits, navigation: PhotoNavigation, region: CanvasRegion,
-    allowInteraction: Boolean, modifier: Modifier = Modifier
+    comparingOriginal: Boolean, allowInteraction: Boolean, modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var retry by remember(photo) { mutableIntStateOf(0) }
@@ -84,6 +84,9 @@ internal fun DetailTiles(
     }
     }
     val source = session?.getOrNull()
+    DisposableEffect(source) {
+        onDispose { if (source != null) closeTileSession(source) }
+    }
     val sourceArea = source?.let {
         val crop = edits.geometry.nativeCrop(it.originalWidth, it.originalHeight, edits.crop)
         edits.geometry.outputBounds(crop).let { bounds -> bounds[2] to bounds[3] }
@@ -123,13 +126,20 @@ internal fun DetailTiles(
         }
     }
     val ready = request != null && areas.isNotEmpty() && areas.all(loaded::containsKey)
+    // Retain only a complete view with the same source, geometry, comparison mode and placement.
+    val previous = remember(photo, request?.sourceId, transform, edits.crop, edits.geometry, comparingOriginal) {
+        mutableStateOf<List<DetailTile>>(emptyList())
+    }
+    val current = if (ready) visible.mapNotNull(loaded::get) else emptyList()
+    if (current.isNotEmpty()) SideEffect { previous.value = current }
+    val displayed = if (ready) current else previous.value
     Box(modifier) {
-        if (ready && transform != null) Canvas(Modifier.fillMaxSize()) {
+        if (displayed.isNotEmpty() && areas.isNotEmpty() && transform != null) Canvas(Modifier.fillMaxSize()) {
             val placement = transform
             drawRect(photoBackground)
             clipRect(region.left, region.top, region.left + region.width, region.top + region.height) {
-                for (area in visible) {
-                    val tile = loaded[area] ?: continue
+                for (tile in displayed) {
+                    val area = tile.area
                     val x = (placement.left + area.x * placement.scale).roundToInt()
                     val y = (placement.top + area.y * placement.scale).roundToInt()
                     val right = (placement.left + (area.x + area.width) * placement.scale).roundToInt()

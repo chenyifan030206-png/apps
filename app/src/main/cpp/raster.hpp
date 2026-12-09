@@ -4,6 +4,7 @@
 #include <lcms2.h>
 #include <tiffio.h>
 #include <cstdint>
+#include <unistd.h>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -67,6 +68,14 @@ public:
             (info_.flags & ANDROID_BITMAP_FLAGS_ALPHA_MASK) == ANDROID_BITMAP_FLAGS_ALPHA_PREMUL;
         if (info_.format == ANDROID_BITMAP_FORMAT_RGBA_8888) {
             const auto* p = row + 4 * x;
+            if (!has_alpha) {
+                static const auto decoded = [] {
+                    std::array<float, 256> values{};
+                    for (size_t i = 0; i < values.size(); ++i) values[i] = decode_srgb(float(i) / 255.f);
+                    return values;
+                }();
+                return working_pixel({decoded[p[0]], decoded[p[1]], decoded[p[2]]}, 1.f, false, true);
+            }
             return working_pixel({p[0] / 255.f, p[1] / 255.f, p[2] / 255.f},
                 has_alpha ? p[3] / 255.f : 1.f, premultiplied);
         }
@@ -93,6 +102,19 @@ inline TiffHandle open_tiff(const char* path, const char* mode) {
     if (!options) throw std::runtime_error("无法分配 TIFF 缓冲区");
     TIFFOpenOptionsSetMaxSingleMemAlloc(options.get(), 192 * 1024 * 1024LL);
     return TiffHandle(TIFFOpenExt(path, mode, options.get()), TIFFClose);
+}
+
+inline TiffHandle open_output_tiff(const char* path, int fd) {
+    if (fd < 0) return open_tiff(path, "w");
+    auto options = std::unique_ptr<TIFFOpenOptions, decltype(&TIFFOpenOptionsFree)>(
+        TIFFOpenOptionsAlloc(), TIFFOpenOptionsFree);
+    if (!options) throw std::runtime_error("无法分配 TIFF 缓冲区");
+    TIFFOpenOptionsSetMaxSingleMemAlloc(options.get(), 192 * 1024 * 1024LL);
+    const int file = dup(fd);
+    if (file < 0) return {nullptr, TIFFClose};
+    auto* tiff = TIFFFdOpenExt(file, "export", "w", options.get());
+    if (!tiff) close(file);
+    return {tiff, TIFFClose};
 }
 
 inline const std::vector<uint8_t>& srgb_profile() {

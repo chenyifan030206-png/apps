@@ -66,7 +66,10 @@ class NativeTileAcceptanceTest {
                 reader.recycle()
                 tile.recycle()
             }
-        } finally { temporary.delete() }
+        } finally {
+            session.close()
+            temporary.delete()
+        }
     }
 
     private fun channels(bitmap: Bitmap): IntArray {

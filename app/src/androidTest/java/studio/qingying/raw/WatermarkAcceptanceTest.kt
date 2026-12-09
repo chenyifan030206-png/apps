@@ -65,7 +65,7 @@ class WatermarkAcceptanceTest {
                 val layout = WatermarkLayout.build(spec, photo.metadata, base.width, base.height, logo)
                 val preview = layout.composite(base)
                 try {
-                    val dimensions = photo.export(out, Edits(), ExportFormat.PNG, 94, ExportSpace.SRGB, spec, logo, proxy)
+                    val dimensions = photo.export(out, Edits(), ExportFormat.PNG, 94, ExportSpace.SRGB, spec, logo)
                     assertArrayEquals(intArrayOf(preview.width, preview.height), dimensions)
                     val check = BitmapFactory.decodeFile(out.absolutePath)
                     try {
@@ -94,7 +94,7 @@ class WatermarkAcceptanceTest {
             val kept = File(samples, "retained.jpg")
             val edits = Edits(crop = 1)
             val size = photo.export(kept, edits, ExportFormat.JPEG, 95,
-                watermark = WatermarkSpec(true, WatermarkTemplate.Gallery, keepExif = true), editorProxy = proxy)
+                watermark = WatermarkSpec(true, WatermarkTemplate.Gallery, keepExif = true))
             ExifInterface(kept.absolutePath).apply {
                 assertEquals("ILCE-7CM2", getAttribute(ExifInterface.TAG_MODEL))
                 assertEquals(ExifInterface.ORIENTATION_NORMAL, getAttributeInt(ExifInterface.TAG_ORIENTATION, -1))
@@ -103,7 +103,7 @@ class WatermarkAcceptanceTest {
             }
             val pngExif = File(samples, "retained.png")
             val pngSize = photo.export(pngExif, edits, ExportFormat.PNG, 95,
-                watermark = WatermarkSpec(true, WatermarkTemplate.Gallery, keepExif = true), editorProxy = proxy)
+                watermark = WatermarkSpec(true, WatermarkTemplate.Gallery, keepExif = true))
             ExifInterface(pngExif.absolutePath).apply {
                 assertEquals("ILCE-7CM2", getAttribute(ExifInterface.TAG_MODEL))
                 assertEquals(ExifInterface.ORIENTATION_NORMAL, getAttributeInt(ExifInterface.TAG_ORIENTATION, -1))
@@ -130,7 +130,7 @@ class WatermarkAcceptanceTest {
         val spec = WatermarkSpec(true, WatermarkTemplate.LeicaBlack, signature = "清影 · A7C II")
         val layer = WatermarkLayout.build(spec, photo.metadata, proxy.width, proxy.height, null)
         try {
-            val size = photo.export(output, edits, ExportFormat.JPEG, 92, watermark = spec, editorProxy = proxy)
+            val size = photo.export(output, edits, ExportFormat.JPEG, 92, watermark = spec)
             val border = (4672 * layer.border).roundToInt()
             assertTrue("Expected 33 MP full resolution", size[0].toLong() * size[1] > 32_000_000)
             val dimensions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
