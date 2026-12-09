@@ -1,5 +1,6 @@
 package studio.qingying.raw
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -46,6 +47,16 @@ class CropWorkspaceAcceptanceTest {
                 assertEquals(bounds[3],b.height)
                 for (y in 0 until b.height step 7) for (x in 0 until b.width step 7)
                     assertEquals("Source-aligned sample $x,$y", a.getPixel(x+bounds[0],y+bounds[1]),b.getPixel(x,y))
+                if (InstrumentationRegistry.getArguments().getString("cropEvidence") == "true") {
+                    val dir = File(context.filesDir, "crop-evidence").apply { mkdirs() }
+                    cropped.copyTo(File(dir, "crop-export.png"), overwrite = true)
+                    val roi = Bitmap.createBitmap(a,bounds[0],bounds[1],bounds[2],bounds[3])
+                    try {
+                        File(dir, "full-plane-reference.png").outputStream().use {
+                            roi.compress(Bitmap.CompressFormat.PNG,100,it)
+                        }
+                    } finally { roi.recycle() }
+                }
             } finally { a.recycle(); b.recycle() }
             assertArrayEquals(original,input.readBytes())
         } finally { full.delete(); cropped.delete() }

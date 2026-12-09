@@ -86,13 +86,14 @@ internal fun moveCrop(rect: CropSpec, direction: Pair<Int, Int>, dx: Float, dy: 
 @Composable
 internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, save: (Edits) -> Unit) {
     val initial = remember(frame, committed) { CropDraft.from(committed, frame.width, frame.height) }
-    var draft by remember(initial) { mutableStateOf(initial) }
+    var window by remember(initial) { mutableStateOf(initial.window) }
+    var transform by remember(initial) { mutableStateOf(initial.transform) }
     var locked by remember { mutableStateOf(false) }
     var activeRatio by remember { mutableStateOf<Float?>(null) }
     var grid by remember { mutableStateOf(true) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
-    val rotated = draft.transform.turns and 1 == 1
+    val rotated = transform.turns and 1 == 1
     val width = if (rotated) frame.height else frame.width
     val height = if (rotated) frame.width else frame.height
     val base by produceState<Bitmap?>(null, frame, committed) {
@@ -111,10 +112,11 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
         val normalized = value*height/width
         val h = min(1f, 1f/normalized)
         val w = (h*normalized).coerceAtMost(1f)
-        draft = draft.copy(window = CropSpec((1f-w)*.5f,(1f-h)*.5f,(1f+w)*.5f,(1f+h)*.5f))
+        window = CropSpec((1f-w)*.5f,(1f-h)*.5f,(1f+w)*.5f,(1f+h)*.5f)
     }
     fun turn(delta: Int) {
-        draft = CropDraft(CropDraft.orient(draft.window,delta),draft.transform.copy(turns=(draft.transform.turns+delta) and 3))
+        window = CropDraft.orient(window,delta)
+        transform = transform.copy(turns=(transform.turns+delta) and 3)
         activeRatio = activeRatio?.let { 1f/it }
         zoom = 1f
         pan = Offset.Zero
@@ -130,7 +132,7 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                 TextButton(onClick = {
                     if (locked) locked = false
                     else {
-                        val rc = draft.window
+                        val rc = window
                         activeRatio = (rc.right-rc.left)*width / ((rc.bottom-rc.top)*height)
                         locked = true
                     }
@@ -138,7 +140,8 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                 TextButton(onClick = { ratio(1f/(activeRatio ?: width.toFloat()/height)) }) { Text("横竖互换") }
                 TextButton(onClick = { grid = !grid }) { Text(if (grid) "隐藏网格" else "显示网格") }
                 TextButton(onClick = {
-                    draft = CropDraft(CropSpec.Full,Geometry())
+                    window = CropSpec.Full
+                    transform = Geometry()
                     activeRatio = null; locked = false; zoom = 1f; pan = Offset.Zero
                 }) { Text("重置") }
             }
@@ -146,20 +149,20 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                 TextButton(onClick = { turn(3) }) { Text("左转") }
                 TextButton(onClick = { turn(1) }) { Text("右转") }
                 TextButton(onClick = {
-                    val rc=draft.window
-                    val transform = if (rotated) draft.transform.copy(flipY=!draft.transform.flipY)
-                        else draft.transform.copy(flipX=!draft.transform.flipX)
-                    draft=CropDraft(CropSpec(1-rc.right,rc.top,1-rc.left,rc.bottom),transform)
+                    val rc=window
+                    transform = if (rotated) transform.copy(flipY=!transform.flipY)
+                        else transform.copy(flipX=!transform.flipX)
+                    window = CropSpec(1-rc.right,rc.top,1-rc.left,rc.bottom)
                 }) { Text("水平翻转") }
                 TextButton(onClick = {
-                    val rc=draft.window
-                    val transform = if (rotated) draft.transform.copy(flipX=!draft.transform.flipX)
-                        else draft.transform.copy(flipY=!draft.transform.flipY)
-                    draft=CropDraft(CropSpec(rc.left,1-rc.bottom,rc.right,1-rc.top),transform)
+                    val rc=window
+                    transform = if (rotated) transform.copy(flipX=!transform.flipX)
+                        else transform.copy(flipY=!transform.flipY)
+                    window = CropSpec(rc.left,1-rc.bottom,rc.right,1-rc.top)
                 }) { Text("垂直翻转") }
             }
-            EditSlider("拉直",draft.transform.angle,-45f..45f,true,"°",
-                { draft = draft.copy(transform = draft.transform.copy(angle = it)) }, {})
+            EditSlider("拉直",transform.angle,-45f..45f,true,"°",
+                { transform = transform.copy(angle = it) }, {})
         }
     }
     @Composable fun preview(modifier: Modifier) {
@@ -174,7 +177,7 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
             awaitEachGesture {
                 val down = awaitFirstDown()
                 val plane = placement(Size(size.width.toFloat(),size.height.toFloat()))
-                val origin = draft.window
+                val origin = window
                 val box = Rect(plane.left+origin.left*plane.width,plane.top+origin.top*plane.height,
                     plane.left+origin.right*plane.width,plane.top+origin.bottom*plane.height)
                 val hit = 24.dp.toPx()
@@ -196,7 +199,7 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                     val event = awaitPointerEvent()
                     val at = event.changes.firstOrNull { it.id == down.id }
                     if (event.changes.count { it.pressed } > 1) {
-                        if (!multi) { draft=draft.copy(window=origin); multi=true }
+                        if (!multi) { window=origin; multi=true }
                         val factor = (zoom*event.calculateZoom()).coerceIn(1f,5f)
                         val center = Offset(size.width*.5f,size.height*.5f)
                         val anchor = event.calculateCentroid(false)
@@ -209,10 +212,10 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                         val delta = at.position-down.position
                         if (changed || delta.getDistance() > viewConfiguration.touchSlop) {
                             changed = true
-                            draft = draft.copy(window = moveCrop(origin,horizontal to vertical,
+                            window = moveCrop(origin,horizontal to vertical,
                                 delta.x/plane.width,delta.y/plane.height,ratio,
                                 min(.2f,max(24.dp.toPx()/plane.width,32f/width)),
-                                min(.2f,max(24.dp.toPx()/plane.height,32f/height))))
+                                min(.2f,max(24.dp.toPx()/plane.height,32f/height)))
                             at.consume()
                         }
                     }
@@ -227,7 +230,7 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
         }) {
             drawRect(photoBackground)
             val plane = placement(size)
-            val g = draft.transform
+            val g = transform
             val pivot = plane.center
             val image = base?.asImageBitmap()
             if (image != null) {
@@ -245,7 +248,7 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
                     }
                 }
             }
-            val r=draft.window
+            val r=window
             val box=Rect(plane.left+r.left*plane.width,plane.top+r.top*plane.height,
                 plane.left+r.right*plane.width,plane.top+r.bottom*plane.height)
             val shade=Color.Black.copy(alpha=.43f)
@@ -277,7 +280,10 @@ internal fun CropWorkspace(frame: Proxy, committed: Edits, close: () -> Unit, sa
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
             TextButton(onClick=close) { Text("取消") }
             Text("裁切",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
-            TextButton(onClick={ save(if (draft == initial) committed else draft.apply(committed)) }) { Text("完成") }
+            TextButton(onClick={
+                val draft = CropDraft(window, transform)
+                save(if (draft == initial) committed else draft.apply(committed))
+            }) { Text("完成") }
         }
         BoxWithConstraints(Modifier.weight(1f)) {
             if (maxWidth>maxHeight) Row(Modifier.fillMaxSize()) {
