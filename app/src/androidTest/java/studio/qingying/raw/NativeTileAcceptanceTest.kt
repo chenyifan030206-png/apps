@@ -30,7 +30,7 @@ class NativeTileAcceptanceTest {
         assertTrue("Missing fixture ${file.name}", file.isFile)
         val photo = PhotoFile.identify(file, file.name)
         val signal = CancellationSignal()
-        val session = SourceSession.open(photo, context.cacheDir, edits, signal)
+        val session = SourceSession.open(photo, context.cacheDir, signal)
         assertEquals(file.extension.equals("jpg", ignoreCase = true), session.provider.usesRegionDecoder)
         val temporary = File.createTempFile("roi-", ".png", context.cacheDir)
         try {

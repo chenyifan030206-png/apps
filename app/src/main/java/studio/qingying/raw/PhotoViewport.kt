@@ -66,33 +66,41 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val edge = minOf(compatiblePreviewEdge, maxOf(frame.width, frame.height))
             var active: Pair<PreviewRequest, CancellationSignal>? = null
-            snapshotFlow { latest.value }.onEach { next ->
-                active?.let { (running, signal) ->
-                    if (next == null || !next.accepts(running)) signal.cancel()
-                }
-            }.conflate().collect { requested ->
-                if (requested == null) return@collect
-                val signal = CancellationSignal()
-                active = requested to signal
-                editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
-                val bitmap = try {
-                    coroutineScope {
-                        val job = async(Dispatchers.Default) {
-                            editorCounter("qy.preview_source_width", frame.width.toLong())
-                            editorCounter("qy.preview_source_height", frame.height.toLong())
-                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, -1, signal, edge) }
-                        }
-                        try {
-                            job.await()
-                        } finally {
-                            signal.cancel()
-                        }
+            var source = 0L
+            try {
+                snapshotFlow { latest.value }.onEach { next ->
+                    active?.let { (running, signal) ->
+                        if (next == null || !next.accepts(running)) signal.cancel()
                     }
-                } finally {
-                    active = null
-                } ?: return@collect
-                // Keep motion visible while dragging and discard results for an outdated view.
-                if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
+                }.conflate().collect { requested ->
+                    if (requested == null) return@collect
+                    val signal = CancellationSignal()
+                    active = requested to signal
+                    editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
+                    val bitmap = try {
+                        coroutineScope {
+                            val job = async(Dispatchers.Default) {
+                                editorCounter("qy.preview_source_width", frame.width.toLong())
+                                editorCounter("qy.preview_source_height", frame.height.toLong())
+                                if (source == 0L) source = editorTrace("qy.preview_source_copy") {
+                                    NativeRaw.createPreviewSource(frame.rgb, frame.alpha, frame.width, frame.height, frame.sceneReferred)
+                                }
+                                editorTrace("qy.render_start") { requested.edits.renderPreview(frame, -1, signal, edge, source) }
+                            }
+                            try {
+                                job.await()
+                            } finally {
+                                signal.cancel()
+                            }
+                        }
+                    } finally {
+                        active = null
+                    } ?: return@collect
+                    // Keep motion visible while dragging and discard results for an outdated view.
+                    if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
+                }
+            } finally {
+                if (source != 0L) NativeRaw.closePreviewSource(source)
             }
         }
     }
@@ -166,7 +174,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
                 GpuPreview(it, { detailOnGpu = it }) { fallback = true }.also { view -> surface = view }
             }, update = {
                 val window = currentRegion(surfaceSize)
-                editorTrace("qy.viewport_update") {
+                if (displayOnGpu || (if (before) neutral == null else bitmap == null)) editorTrace("qy.viewport_update") {
                     it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop, geometry = edits.geometry)
                     else if (displayOnGpu) edits else lastGpuEdits, navigation.zoom, navigation.pan.x, navigation.pan.y, window)
                 }

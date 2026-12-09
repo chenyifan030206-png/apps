@@ -68,12 +68,13 @@ internal fun DetailTiles(
     val context = LocalContext.current
     var retry by remember(photo) { mutableIntStateOf(0) }
     val mayPrepare = navigation.actualPixels || navigation.zoom >= 2.25f
-    val useRegionDecoder = edits.supportsJpegRegion()
-    val session by key(photo, mayPrepare, useRegionDecoder, retry) { produceState<Result<SourceSession>?>(null) {
+    var requestedSource by remember(photo) { mutableStateOf(false) }
+    LaunchedEffect(mayPrepare) { if (mayPrepare) requestedSource = true }
+    val session by key(photo, requestedSource, retry) { produceState<Result<SourceSession>?>(null) {
         value = null
-        if (mayPrepare) {
+        if (requestedSource) {
             try {
-                value = Result.success(tileWork { SourceSession.open(photo, context.cacheDir, edits, it) })
+                value = Result.success(tileWork { SourceSession.open(photo, context.cacheDir, it) })
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
