@@ -931,6 +931,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                 updates.cancel()
                 task.close()
                 exportTask = null
+                android.util.Log.i("QyExport", "task_released cancelled=${task.signal.isCanceled}")
             }
         }
     }

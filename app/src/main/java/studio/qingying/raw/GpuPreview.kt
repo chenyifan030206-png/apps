@@ -84,6 +84,7 @@ internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit =
     private var height = 0
     private var locations = IntArray(18)
     private var baseProgram = 0
+    private lateinit var baseLocations: IntArray
     private var base = DevelopedLayer()
     private var developed = DevelopedLayer()
     private var original = DevelopedLayer()
@@ -301,6 +302,9 @@ internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit =
                 "FP32 neighborhood framebuffer unsupported"
             }
             baseProgram = link(vertexSource, baseSource)
+            baseLocations = arrayOf("row0", "row1", "row2", "tone", "sceneReferred", "placement").map {
+                GL.glGetUniformLocation(baseProgram, it)
+            }.toIntArray()
             val names = IntArray(1)
             GL.glGenFramebuffers(1,names,0)
             base.framebuffer = names[0]
@@ -321,11 +325,10 @@ internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit =
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GL.GL_TEXTURE_2D,texture)
         val matrix = NativeRaw.matrix(edits.ev,edits.warmth,edits.tint)
-        for ((row,name) in listOf("row0","row1","row2").withIndex())
-            GL.glUniform3fv(GL.glGetUniformLocation(baseProgram,name),1,matrix,row*3)
-        GL.glUniform3f(GL.glGetUniformLocation(baseProgram,"tone"),edits.contrast,edits.shadows,edits.highlights)
-        GL.glUniform1i(GL.glGetUniformLocation(baseProgram,"sceneReferred"),if (frame.sceneReferred) 1 else 0)
-        GL.glUniform4f(GL.glGetUniformLocation(baseProgram,"placement"),1f,1f,0f,0f)
+        for (row in 0..2) GL.glUniform3fv(baseLocations[row], 1, matrix, row * 3)
+        GL.glUniform3f(baseLocations[3], edits.contrast, edits.shadows, edits.highlights)
+        GL.glUniform1i(baseLocations[4], if (frame.sceneReferred) 1 else 0)
+        GL.glUniform4f(baseLocations[5], 1f, 1f, 0f, 0f)
         GL.glViewport(0,0,frame.width,frame.height)
         editorTrace("qy.gpu_neighborhood_base") { GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4) }
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,0)
