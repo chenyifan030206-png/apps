@@ -34,6 +34,8 @@ private val additional = listOf(0 to "自动选项", 6 to "预设", 7 to "版本
     10 to "风格", 11 to "曲线", 12 to "高级影调")
 private val lightParameters = listOf("曝光", "对比度", "高光", "阴影", Control.Whites.title, Control.Blacks.title)
 
+internal const val CROP_WORKSPACE_TOOL = -1
+
 @Composable
 internal fun EditorWorkspace(
     frame: Proxy, model: EditorModel, original: Boolean, editing: Boolean, focused: String?,
@@ -175,7 +177,7 @@ private fun WorkspaceTools(model: EditorModel, editing: Boolean, focused: String
         if (wide) Column(modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
             TextButton(enabled = !model.busy && !model.autoAnalyzing, onClick = { model.applyAuto() }) { Text("自动") }
             TextButton(onClick = { select(6) }) { Text("预设") }
-            TextButton(onClick = { select(5) }) { Text("裁剪") }
+            TextButton(onClick = { select(CROP_WORKSPACE_TOOL) }) { Text("裁剪") }
             TextButton(onClick = { select(page) }) { Text("编辑") }
             TextButton(onClick = { select(8) }) { Text("蒙版") }
             TextButton(onClick = watermark) { Text("水印") }
@@ -186,7 +188,7 @@ private fun WorkspaceTools(model: EditorModel, editing: Boolean, focused: String
             TextButton(enabled = !model.busy && !model.autoAnalyzing, onClick = { model.applyAuto() },
                 contentPadding = PaddingValues(horizontal = 8.dp)) { Text("自动") }
             TextButton(onClick = { select(6) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("预设") }
-            TextButton(onClick = { select(5) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("裁剪") }
+            TextButton(onClick = { select(CROP_WORKSPACE_TOOL) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("裁剪") }
             TextButton(onClick = { select(page) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("编辑") }
             TextButton(onClick = { select(8) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("蒙版") }
             TextButton(onClick = watermark, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("水印") }

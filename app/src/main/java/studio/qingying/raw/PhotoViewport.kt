@@ -49,7 +49,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val photoBackground = Color(0xFF101010)
+internal val photoBackground = Color(0xFF101010)
 private const val compatiblePreviewEdge = 1024
 
 private data class PreviewRequest(val edits: Edits, val interactive: Boolean) {
@@ -66,33 +66,41 @@ private fun rememberCpuPreview(frame: Proxy, request: PreviewRequest?): State<Bi
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val edge = minOf(compatiblePreviewEdge, maxOf(frame.width, frame.height))
             var active: Pair<PreviewRequest, CancellationSignal>? = null
-            snapshotFlow { latest.value }.onEach { next ->
-                active?.let { (running, signal) ->
-                    if (next == null || !next.accepts(running)) signal.cancel()
-                }
-            }.conflate().collect { requested ->
-                if (requested == null) return@collect
-                val signal = CancellationSignal()
-                active = requested to signal
-                editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
-                val bitmap = try {
-                    coroutineScope {
-                        val job = async(Dispatchers.Default) {
-                            editorCounter("qy.preview_source_width", frame.width.toLong())
-                            editorCounter("qy.preview_source_height", frame.height.toLong())
-                            editorTrace("qy.render_start") { requested.edits.renderPreview(frame, -1, signal, edge) }
-                        }
-                        try {
-                            job.await()
-                        } finally {
-                            signal.cancel()
-                        }
+            var source = 0L
+            try {
+                snapshotFlow { latest.value }.onEach { next ->
+                    active?.let { (running, signal) ->
+                        if (next == null || !next.accepts(running)) signal.cancel()
                     }
-                } finally {
-                    active = null
-                } ?: return@collect
-                // Keep motion visible while dragging and discard results for an outdated view.
-                if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
+                }.conflate().collect { requested ->
+                    if (requested == null) return@collect
+                    val signal = CancellationSignal()
+                    active = requested to signal
+                    editorTrace("qy.render_enqueue") { editorCounter("qy.preview_interactive", if (requested.interactive) 1 else 0) }
+                    val bitmap = try {
+                        coroutineScope {
+                            val job = async(Dispatchers.Default) {
+                                editorCounter("qy.preview_source_width", frame.width.toLong())
+                                editorCounter("qy.preview_source_height", frame.height.toLong())
+                                if (source == 0L) source = editorTrace("qy.preview_source_copy") {
+                                    NativeRaw.createPreviewSource(frame.rgb, frame.alpha, frame.width, frame.height, frame.sceneReferred)
+                                }
+                                editorTrace("qy.render_start") { requested.edits.renderPreview(frame, -1, signal, edge, source) }
+                            }
+                            try {
+                                job.await()
+                            } finally {
+                                signal.cancel()
+                            }
+                        }
+                    } finally {
+                        active = null
+                    } ?: return@collect
+                    // Keep motion visible while dragging and discard results for an outdated view.
+                    if (latest.value?.accepts(requested) == true) editorTrace("qy.preview_publish") { value = bitmap } else bitmap.recycle()
+                }
+            } finally {
+                if (source != 0L) NativeRaw.closePreviewSource(source)
             }
         }
     }
@@ -142,7 +150,8 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
         value = tileWork { snapshot.renderMaskOverlay(small, 0, it, 640) }
     }
     val showCoverage = !before && model.effectiveOverlayMask() == coverageLayer?.id && coverageLayer != null
-    val displayOnGpu = !fallback && edits.canUseGpuPreview()
+    var detailOnGpu by remember { mutableStateOf(false) }
+    val displayOnGpu = !fallback && edits.canUseGpuPreview(detailOnGpu)
     var lastGpuEdits by remember(frame) { mutableStateOf(Edits(crop = edits.crop)) }
     SideEffect { if (displayOnGpu) lastGpuEdits = edits }
     val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, model.dragPreview))
@@ -156,16 +165,16 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
     val canNavigate by rememberUpdatedState(model.canNavigatePhotos && !original)
     val bounds = remember(frame, edits.geometry, edits.crop) {
         val crop = edits.geometry.nativeCrop(frame.width, frame.height, edits.crop)
-        if (edits.geometry.turns % 2 == 1) crop[3] to crop[2] else crop[2] to crop[3]
+        edits.geometry.outputBounds(crop).let { it[2] to it[3] }
     }
     Box(modifier.background(photoBackground).clipToBounds().onSizeChanged { surfaceSize = it }) {
         if (!fallback) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
-                GpuPreview(it) { fallback = true }.also { view -> surface = view }
+                GpuPreview(it, { detailOnGpu = it }) { fallback = true }.also { view -> surface = view }
             }, update = {
                 val window = currentRegion(surfaceSize)
-                editorTrace("qy.viewport_update") {
+                if (displayOnGpu || (if (before) neutral == null else bitmap == null)) editorTrace("qy.viewport_update") {
                     it.submit(frame, if (displayOnGpu && before) Edits(crop = edits.crop, geometry = edits.geometry)
                     else if (displayOnGpu) edits else lastGpuEdits, navigation.zoom, navigation.pan.x, navigation.pan.y, window)
                 }
@@ -181,11 +190,14 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             }
         }
         if (!displayOnGpu) {
-            val visible = if (before) neutral else bitmap
+            val visible = if (before) neutral ?: bitmap else bitmap
             val image = remember(visible) { visible?.asImageBitmap() }
             if (image != null) Canvas(Modifier.fillMaxSize().semantics {
                 contentDescription = if (before) "修改前的照片" else "照片预览"
             }) {
+                // The retained SurfaceView can contain pixels outside the new crop.
+                // Cover the entire surface before painting the compatible frame.
+                drawRect(photoBackground)
                 val region = currentRegion(IntSize(size.width.roundToInt(), size.height.roundToInt()))
                 val fit = minOf(region.width / image.width, region.height / image.height) * navigation.zoom
                 val width = (fit * image.width).roundToInt().coerceAtLeast(1)

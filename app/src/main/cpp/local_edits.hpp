@@ -128,10 +128,17 @@ public:
             }
             layers.push_back(std::move(layer));
         }
+        if (idx + 5 == packet.size() && packet[idx] == 2.f) {
+            const auto* rc = packet.data() + idx + 1;
+            if (rc[0] >= 0.f && rc[0] < rc[2] && rc[2] <= 1.f &&
+                rc[1] >= 0.f && rc[1] < rc[3] && rc[3] <= 1.f)
+                output_crop = {rc[0], rc[1], rc[2], rc[3]};
+        }
     }
 
     std::array<float,11> g{0.f,0.f,0.f,0.f,0.f,0.f,1.f,1.f,0.f,0.f,0.f};
     int overlay=-1;
+    std::array<float,4> output_crop{0.f,0.f,1.f,1.f};
     bool has_layers() const { return !layers.empty(); }
     bool samples_neighbors() const {
         return std::any_of(layers.begin(), layers.end(), [](const Layer& layer) {

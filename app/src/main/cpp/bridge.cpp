@@ -329,17 +329,39 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
 }
 
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_studio_qingying_raw_NativeRaw_createPreviewSource(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
+        jint width, jint height, jboolean scene_referred) {
+    return guarded<jlong>(env, [&] {
+        check_size(width, height);
+        auto frame = std::make_unique<PreviewFrame>(PreviewFrame{copy_floats(env,rgb),copy_floats(env,alpha),
+            width,height,bool(scene_referred),alpha!=nullptr});
+        if (frame->rgb.size()!=size_t(width)*height*3 || (alpha && frame->opacity.size()!=size_t(width)*height))
+            throw std::runtime_error("预览输入尺寸无效");
+        return reinterpret_cast<jlong>(frame.release());
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_studio_qingying_raw_NativeRaw_closePreviewSource(JNIEnv*, jobject, jlong source) {
+    delete reinterpret_cast<PreviewFrame*>(source);
+}
+
 extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_renderProfessional(JNIEnv* env, jobject, jfloatArray rgb, jfloatArray alpha,
         jint width, jint height, jboolean scene_referred, jfloat ev, jfloat warmth, jfloat tint,
-        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal, jint edge, jboolean overlay_only) {
+        jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jfloatArray pro, jobject signal, jint edge, jboolean overlay_only, jlong source) {
     return guarded<jintArray>(env,[&]() -> jintArray {
         const auto is_cancelled = signal ? env->GetMethodID(env->GetObjectClass(signal), "isCanceled", "()Z") : nullptr;
         const auto cancelled = [&] { return is_cancelled && env->CallBooleanMethod(signal, is_cancelled); };
         if (cancelled()) return nullptr;
         check_size(width,height);
-        PreviewFrame frame{copy_floats(env,rgb),copy_floats(env,alpha),width,height,bool(scene_referred),alpha!=nullptr};
-        if (frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
+        std::optional<PreviewFrame> temporary;
+        if (!source) temporary.emplace(PreviewFrame{copy_floats(env,rgb),copy_floats(env,alpha),width,height,
+            bool(scene_referred),alpha!=nullptr});
+        const auto& frame = source ? *reinterpret_cast<const PreviewFrame*>(source) : *temporary;
+        if (frame.width != width || frame.height != height ||
+            frame.rgb.size()!=size_t(width)*height*3 || (alpha && frame.opacity.size()!=size_t(width)*height))
             throw std::runtime_error("预览输入尺寸无效");
         Parameters edits{ev,warmth,tint,contrast,shadows,highlights,crop,copy_floats(env,pro)};
         const NativeTrace trace(overlay_only ? "qy.mask_coverage" : "qy.stage_compute");

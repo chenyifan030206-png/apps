@@ -72,13 +72,19 @@ data_sources {{ config {{ name: "linux.process_stats" process_stats_config {{ pr
 '''
 
 
-def open_editor(dev, photo):
+def open_editor(dev, photo, route=None):
     dev.shell("input", "keyevent", "KEYCODE_WAKEUP")
     dev.shell("wm", "dismiss-keyguard")
     dev.shell("am", "force-stop", PACKAGE)
-    dev.shell("am", "start", "-n", PACKAGE + "/.MainActivity")
+    launch = ["am", "start", "-n", PACKAGE + "/.MainActivity"]
+    if route:
+        launch += ["--es", "qingyingPreviewRoute", route]
+    dev.shell(*launch)
     time.sleep(1.2)
     dev.click(photo)
+    if route:
+        dev.click("历史")
+        dev.click("重置编辑")
     dev.click("自动")
     dev.click("编辑", required=False)
     dev.click("光线", required=False)
@@ -116,7 +122,7 @@ def exercise(dev, seconds, focused):
     dev.shell(f"input tap {width // 2} {held_y}; input tap {width // 2} {held_y}")
 
 
-def capture(dev, photo, stem, seconds, focused):
+def capture(dev, photo, stem, seconds, focused, route=None):
     dev.shell("rm", "-f", REMOTE_TRACE)
     config = trace_config(110).encode("utf-8")
     stem.with_suffix(".pbtxt").write_bytes(config)
@@ -127,7 +133,7 @@ def capture(dev, photo, stem, seconds, focused):
         raise RuntimeError(status)
     stem.with_suffix(".capture.log").write_text(status, encoding="utf-8")
     try:
-        open_editor(dev, photo)
+        open_editor(dev, photo, route)
         time.sleep(5)
         dev.shell("dumpsys", "gfxinfo", PACKAGE, "reset")
         exercise(dev, seconds, focused)

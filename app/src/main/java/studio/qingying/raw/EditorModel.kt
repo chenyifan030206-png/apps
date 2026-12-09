@@ -90,10 +90,12 @@ internal object NativeRaw {
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
                              highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
+    external fun createPreviewSource(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean): Long
+    external fun closePreviewSource(source: Long)
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
                                     ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
                                     highlights: Float, crop: Int, pro: FloatArray?, signal: CancellationSignal?, edge: Int,
-                                    overlayOnly: Boolean): IntArray?
+                                    overlayOnly: Boolean, source: Long = 0): IntArray?
     external fun matrix(ev: Float, warmth: Float, tint: Float): FloatArray
     external fun renderCpu(rgb: FloatArray, ev: Float, warmth: Float, tint: Float,
                            contrast: Float, shadows: Float, highlights: Float,
@@ -1111,9 +1113,9 @@ internal fun Edits.cpuPreview(proxy: Proxy): Bitmap {
 internal fun Edits.professionalPreview(proxy: Proxy, overlay: Int = -1): Bitmap =
     checkNotNull(renderPreview(proxy, overlay, null))
 
-internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850): Bitmap? {
+internal fun Edits.renderPreview(proxy: Proxy, overlay: Int, signal: CancellationSignal?, edge: Int = 850, source: Long = 0): Bitmap? {
     val packed = NativeRaw.renderProfessional(proxy.rgb, proxy.alpha, proxy.width, proxy.height, proxy.sceneReferred,
-        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(), signal, edge, false) ?: return null
+        ev, warmth, tint, contrast, shadows, highlights, crop, rendererPacket(), signal, edge, false, source) ?: return null
     val bitmap = Bitmap.createBitmap(packed, 2, packed[0], packed[0], packed[1], Bitmap.Config.ARGB_8888)
     if (overlay < 0) return bitmap
     val mask = renderMaskOverlay(proxy, overlay, signal, edge) ?: return bitmap

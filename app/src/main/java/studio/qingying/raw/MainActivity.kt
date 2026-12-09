@@ -46,6 +46,10 @@ private val colors = darkColorScheme(primary = amber, onPrimary = Color(0xFF2117
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "benchmark" || BuildConfig.PROFILEABLE_BUILD)
+            intent.getStringExtra("qingyingPreviewRoute")?.let { name ->
+                PreviewRoute.entries.find { it.name == name }?.let { PreviewRouteSelection.selected = it }
+            }
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT), navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT))
         setContent {
             MaterialTheme(colorScheme = colors) {
@@ -68,6 +72,7 @@ private fun Studio(model: EditorModel) {
     val tiffExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/tiff")) { uri ->
         if (uri != null) model.export(uri, ExportFormat.TIFF)
     }
+    var cropping by rememberSaveable { mutableStateOf(false) }
     var showBuildInfo by rememberSaveable { mutableStateOf(false) }
     var showExport by rememberSaveable { mutableStateOf(false) }
     var showWatermark by rememberSaveable { mutableStateOf(false) }
@@ -84,9 +89,26 @@ private fun Studio(model: EditorModel) {
     val photo = model.currentPhoto
     val context = LocalContext.current
     fun select(page: Int) {
+        if (page == CROP_WORKSPACE_TOOL) {
+            model.finishEdit()
+            cropping = true
+            return
+        }
         focused = null
         editing = true
         model.selectTool(page)
+    }
+    if (inEditor && cropping) {
+        val committed = remember(frame) { model.edits }
+        CropWorkspace(frame, committed, close = { cropping = false }) { next ->
+            if (next != committed) {
+                model.update(next)
+                model.finishEdit()
+                model.navigation.fit()
+            }
+            cropping = false
+        }
+        return
     }
     BackHandler(inEditor) {
         when {

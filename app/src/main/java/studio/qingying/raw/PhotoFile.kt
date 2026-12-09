@@ -36,9 +36,9 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         val layer = watermark?.takeIf { it.enabled }?.let { spec ->
             val proxy = editorProxy ?: preview(720)
             val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
-            val portraitTurn = (edits.geometry.turns and 1) == 1
-            val width = crop[if (portraitTurn) 3 else 2]
-            val height = crop[if (portraitTurn) 2 else 3]
+            val bounds = edits.geometry.outputBounds(crop)
+            val width = bounds[2]
+            val height = bounds[3]
             WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
         }
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,

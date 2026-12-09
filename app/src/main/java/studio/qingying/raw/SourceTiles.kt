@@ -48,7 +48,7 @@ internal data class SourceSession(
 
     companion object {
         private val sequence = AtomicLong()
-        fun open(photo: PhotoFile, cacheDirectory: File, edits: Edits, signal: CancellationSignal): SourceSession {
+        fun open(photo: PhotoFile, cacheDirectory: File, signal: CancellationSignal): SourceSession {
             val mark = MessageDigest.getInstance("SHA-256")
             photo.file.inputStream().buffered().use { input ->
                 val buffer = ByteArray(128 * 1024)
@@ -63,22 +63,35 @@ internal data class SourceSession(
             val orientation = runCatching {
                 ExifInterface(photo.file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
             }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-            val provider = NativeTileProvider.open(photo, cacheDirectory, fingerprint, orientation, edits, signal)
+            val provider = NativeTileProvider.open(photo, cacheDirectory, fingerprint, orientation, signal)
             return SourceSession(sequence.incrementAndGet(), fingerprint, provider.width, provider.height, orientation, provider)
         }
     }
 }
 
+internal fun Edits.supportsJpegRegion(): Boolean =
+    crop == 0 && geometry == Geometry() && canUseGpuPreview() &&
+        listOf(Control.Texture, Control.Clarity, Control.Dehaze, Control.Vignette).none { pro[it] != 0f }
+
 internal class NativeTileProvider private constructor(
     private val photo: PhotoFile,
     private val cacheFile: File?,
+    private val loadFull: ((CancellationSignal) -> NativeTileProvider)?,
     val width: Int,
     val height: Int
 ) {
     val usesRegionDecoder: Boolean get() = cacheFile == null
     private val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
 
+    private var fullProvider: NativeTileProvider? = null
+
     fun render(area: TileArea, edits: Edits, signal: CancellationSignal): Bitmap {
+        if (cacheFile == null && !edits.supportsJpegRegion()) {
+            val full = synchronized(this) {
+                fullProvider ?: checkNotNull(loadFull)(signal).also { fullProvider = it }
+            }
+            return full.render(area, edits, signal)
+        }
         val basic = floatArrayOf(edits.ev, edits.warmth, edits.tint, edits.contrast, edits.shadows, edits.highlights)
         val packet = edits.rendererPacket()
         val pixels = if (cacheFile != null) {
@@ -111,13 +124,14 @@ internal class NativeTileProvider private constructor(
 
     companion object {
         fun open(photo: PhotoFile, cacheDirectory: File, fingerprint: String, orientation: Int,
-                 edits: Edits, signal: CancellationSignal): NativeTileProvider {
-            if (photo.format == "JPEG" && orientation <= ExifInterface.ORIENTATION_NORMAL &&
-                edits.crop == 0 && edits.geometry == Geometry() && edits.canUseGpuPreview()) {
+                 signal: CancellationSignal, allowRegion: Boolean = true): NativeTileProvider {
+            if (allowRegion && photo.format == "JPEG" && orientation <= ExifInterface.ORIENTATION_NORMAL) {
                 val meta = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(photo.file.absolutePath, meta)
                 if (meta.outWidth > 0 && meta.outHeight > 0 && meta.outColorSpace?.isSrgb == true)
-                    return NativeTileProvider(photo, null, meta.outWidth, meta.outHeight)
+                    return NativeTileProvider(photo, null, { cancellation ->
+                        open(photo,cacheDirectory,fingerprint,orientation,cancellation,allowRegion=false)
+                    }, meta.outWidth, meta.outHeight)
             }
             // Full-size development is serial because LibRaw owns a full demosaiced frame during this call.
             return synchronized(rasterGenerationLock) {
@@ -152,7 +166,7 @@ internal class NativeTileProvider private constructor(
                     throw IOException("原图细节缓存不完整")
                 }
                 file.setLastModified(System.currentTimeMillis())
-                NativeTileProvider(photo, file, width, height)
+                NativeTileProvider(photo, file, null, width, height)
             }
         }
     }

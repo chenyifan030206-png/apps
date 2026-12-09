@@ -33,12 +33,17 @@ class GpuProfessionalParityTest {
             val pro = Pros(curves = mapOf(0 to listOf(CurvePoint(0f,0f), CurvePoint(.5f,.38f), CurvePoint(1f,1f))),
                 hsl = mapOf(1 to .45f, 5 to -.2f, 21 to .3f),
                 wheels = mapOf(0 to 32f, 1 to .35f, 4 to .12f), lut = cube, lutAmount = .6f)
+            val renderer = PreviewRenderer { fail("GLES renderer failed") }
+            renderer.onSurfaceCreated(null, null)
+            renderer.onSurfaceChanged(null, n, n)
             for (edits in listOf(Edits(), Edits(ev = .2f, pro = pro), Edits(pro = pro.set(Control.Mono, 1f)),
-                Edits(ev = .15f, pro = pro, geometry = Geometry(turns = 1, flipY = true, angle = 8f, perspectiveX = .15f)))) {
-                val renderer = PreviewRenderer { fail("GLES renderer failed") }
+                Edits(ev = .15f, pro = pro.set(Control.Fade,.18f).set(Control.Vignette,-.17f).let {
+                    if (androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("qingyingGpuDetail") == "true")
+                        it.set(Control.Texture,.45f).set(Control.Clarity,.22f).set(Control.Dehaze,.38f)
+                    else it
+                },
+                    geometry = Geometry(turns = 1, flipY = true, angle = 3.48f, perspectiveX = .15f)))) {
                 renderer.state = PreviewState(frame, edits, 1f, 0f, 0f, CanvasRegion.full(n,n))
-                renderer.onSurfaceCreated(null, null)
-                renderer.onSurfaceChanged(null, n, n)
                 renderer.onDrawFrame(null)
                 val raw = ByteBuffer.allocateDirect(n*n*4)
                 GL.glReadPixels(0, 0, n, n, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, raw)
