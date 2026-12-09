@@ -17,20 +17,10 @@ namespace {
 using namespace rawstudio;
 constexpr int proxy_edge = 1400;
 
-class NativeTrace {
-public:
-    explicit NativeTrace(const char* name) : enabled_(ATrace_isEnabled()) {
-        if (enabled_) ATrace_beginSection(name);
-    }
-    ~NativeTrace() { if (enabled_) ATrace_endSection(); }
-private:
-    bool enabled_;
-};
-
 class RawFrame {
 public:
     explicit RawFrame(const char* path, bool proxy) {
-        check(raw_.open_file(path));
+        { const NativeTrace trace("qy.export.source_open"); check(raw_.open_file(path)); }
         const auto& image = raw_.imgdata;
         if (!image.idata.raw_count) throw std::runtime_error("无法识别或解码相机 RAW");
         check_size(image.sizes.raw_width, image.sizes.raw_height);
@@ -55,8 +45,8 @@ public:
             params.cropbox[2] = inset.cwidth;
             params.cropbox[3] = inset.cheight;
         }
-        check(raw_.unpack());
-        check(raw_.dcraw_process());
+        { const NativeTrace trace("qy.export.raw_unpack"); check(raw_.unpack()); }
+        { const NativeTrace trace("qy.export.raw_develop"); check(raw_.dcraw_process()); }
         auto& s = image.sizes;
         source_width_ = s.width;
         source_height_ = s.height;
@@ -190,15 +180,18 @@ struct PreviewFrame {
 
 template<class Image>
 jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int codec, int quality) {
+    const NativeTrace trace("qy.export.encoder");
+    ExportRowTimings timings;
     bool ok = false;
     if (codec == 2) {
-        ok = write_tiff(image, path);
+        ok = write_tiff(image, path, timings);
     } else {
         using File = std::unique_ptr<FILE, decltype(&fclose)>;
         File out(std::fopen(path, "wb"), fclose);
         if (!out) throw std::runtime_error("无法创建导出文件");
-        ok = (codec == 0 ? write_jpeg(image, out.get(), quality) : write_png(image, out.get()))
-            && std::fflush(out.get()) == 0;
+        ok = codec == 0 ? write_jpeg(image, out.get(), quality, timings) : write_png(image, out.get(), timings);
+        const NativeTrace write("qy.export.write_close");
+        ok = (std::fclose(out.release()) == 0) && ok;
     }
     if (!ok) throw std::runtime_error("导出文件写入失败");
     const jint dimensions[]{image.crop.w, image.crop.h};
@@ -209,7 +202,10 @@ jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int co
 template<class Frame>
 jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, const Parameters& edits,
                        int codec, int quality, const WatermarkInput* mark) {
-    const OutputImage<Frame> image(frame, edits);
+    const auto image = [&] {
+        const NativeTrace trace("qy.export.base_prepare");
+        return OutputImage<Frame>(frame, edits);
+    }();
     if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality);
     return encode_frame(env, image, path, codec, quality);
 }

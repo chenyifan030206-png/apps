@@ -1,4 +1,6 @@
 #pragma once
+
+#include "export_trace.hpp"
 #include <cstdio>
 #include <jpeglib.h>
 #include <png.h>
@@ -248,7 +250,7 @@ public:
 };
 
 template<class Image>
-bool write_jpeg(const Image& image, FILE* file, int quality) {
+bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& timing) {
     const auto& crop = image.crop;
     std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
     const auto& profile = output_profile(image.destination);
@@ -271,13 +273,17 @@ bool write_jpeg(const Image& image, FILE* file, int quality) {
     jpeg_start_compress(codec.get(), TRUE);
     jpeg_write_icc_profile(codec.get(), profile.data(), unsigned(profile.size()));
     while (codec->next_scanline < codec->image_height) {
+        const auto begin = ExportRowTimings::Clock::now();
         for (int x = 0; x < crop.w; ++x) {
             const auto p = image.pixel(x, int(codec->next_scanline));
             const auto rgb = preview_over_white(p.rgb, p.alpha);
             for (int c = 0; c < 3; ++c) pixels[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c],image.destination)*255.f));
         }
+        const auto rendered = ExportRowTimings::Clock::now();
+        timing.render += rendered - begin;
         JSAMPROW row = pixels.data();
         jpeg_write_scanlines(codec.get(), &row, 1);
+        timing.encode += ExportRowTimings::Clock::now() - rendered;
     }
     jpeg_finish_compress(codec.get());
     jpeg_destroy_compress(codec.get());
@@ -285,7 +291,7 @@ bool write_jpeg(const Image& image, FILE* file, int quality) {
 }
 
 template<class Image>
-bool write_png(const Image& image, FILE* file) {
+bool write_png(const Image& image, FILE* file, ExportRowTimings& timing) {
     const auto& crop = image.crop;
     const int channels = image.alpha ? 4 : 3;
     std::vector<uint8_t> row(size_t(crop.w) * channels);
@@ -306,13 +312,17 @@ bool write_png(const Image& image, FILE* file) {
     }
     png_write_info(png, info);
     for (int y = 0; y < crop.h; ++y) {
+        const auto begin = ExportRowTimings::Clock::now();
         for (int x = 0; x < crop.w; ++x) {
             auto* color = row.data() + size_t(x) * channels;
             const auto p = image.pixel(x, y);
             for (int c = 0; c < 3; ++c) color[c] = uint8_t(std::lround(export_transfer(p.rgb[c],image.destination)*255.f));
             if (image.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
         }
+        const auto rendered = ExportRowTimings::Clock::now();
+        timing.render += rendered - begin;
         png_write_row(png, row.data());
+        timing.encode += ExportRowTimings::Clock::now() - rendered;
     }
     png_write_end(png, info);
     png_destroy_write_struct(&png, &info);
@@ -320,7 +330,7 @@ bool write_png(const Image& image, FILE* file) {
 }
 
 template<class Image>
-bool write_tiff(const Image& image, const char* path) {
+bool write_tiff(const Image& image, const char* path, ExportRowTimings& timing) {
     const auto file = open_tiff(path, "w");
     if (!file) return false;
     auto* tiff = file.get();
@@ -343,13 +353,17 @@ bool write_tiff(const Image& image, const char* path) {
     if (image.alpha && !TIFFSetField(tiff, TIFFTAG_EXTRASAMPLES, 1, &extra)) return false;
     std::vector<uint16_t> row(size_t(crop.w) * channels);
     for (int y = 0; y < crop.h; ++y) {
+        const auto begin = ExportRowTimings::Clock::now();
         for (int x = 0; x < crop.w; ++x) {
             auto* color = row.data() + size_t(x) * channels;
             const auto p = image.pixel(x, y);
             for (int c = 0; c < 3; ++c) color[c] = uint16_t(std::lround(export_transfer(p.rgb[c],image.destination) * 65535.f));
             if (image.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
         }
+        const auto rendered = ExportRowTimings::Clock::now();
+        timing.render += rendered - begin;
         if (TIFFWriteScanline(tiff, row.data(), y, 0) < 0) return false;
+        timing.encode += ExportRowTimings::Clock::now() - rendered;
     }
     return TIFFWriteDirectory(tiff) && TIFFFlush(tiff);
 }

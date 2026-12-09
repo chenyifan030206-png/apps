@@ -25,7 +25,7 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
 
     fun buildTileStore(output: File, signal: android.os.CancellationSignal) {
         fun write(bitmap: Bitmap?) = NativeRaw.buildTileStore(file.absolutePath, bitmap, kind, output.absolutePath, signal)
-        if (kind == ANDROID) withBitmap(null, ::write) else write(null)
+        if (kind == ANDROID) withBitmap(null, work = ::write) else write(null)
     }
 
     val metadata: ShotMetadata by lazy { ShotMetadata.read(file) }
@@ -33,31 +33,35 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,
                space: ExportSpace = ExportSpace.SRGB, watermark: WatermarkSpec? = null,
                logo: Bitmap? = null, editorProxy: Proxy? = null): IntArray {
-        val layer = watermark?.takeIf { it.enabled }?.let { spec ->
+        val layer = editorTrace("qy.export.watermark_layout") { watermark?.takeIf { it.enabled }?.let { spec ->
             val proxy = editorProxy ?: preview(720)
             val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
             val bounds = edits.geometry.outputBounds(crop)
             val width = bounds[2]
             val height = bounds[3]
             WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
-        }
+        } }
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
             edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(),
             space.ordinal, layer?.stamp, layer?.packet())
-        return try {
-            val size = if (kind == ANDROID) withBitmap(null, ::write) else write(null)
-            if (watermark?.keepExif == true && format != ExportFormat.TIFF) copyOutputExif(file, output, size)
-            size
-        } finally {
-            layer?.stamp?.recycle()
+        return editorTrace("qy.export.total_native_and_metadata") {
+            try {
+                val size = if (kind == ANDROID) withBitmap(null, exportDecode = true, work = ::write) else write(null)
+                if (watermark?.keepExif == true && format != ExportFormat.TIFF)
+                    editorTrace("qy.export.metadata") { copyOutputExif(file, output, size) }
+                size
+            } finally {
+                editorTrace("qy.export.cleanup") { layer?.stamp?.recycle() }
+            }
         }
     }
 
-    private inline fun <T> withBitmap(maxEdge: Int?, work: (Bitmap) -> T): T {
+    private inline fun <T> withBitmap(maxEdge: Int?, exportDecode: Boolean = false, work: (Bitmap) -> T): T {
         val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)
         val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
-        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+        val bitmap = editorTrace(if (exportDecode) "qy.export.decode_bitmap" else "qy.decode_bitmap") {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
             val mime = info.mimeType.lowercase(Locale.ROOT)
             if (mime !in rasterMimeTypes && format != "ICO")
                 throw IOException("无法识别此照片格式")
@@ -73,7 +77,7 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
                 decoder.setTargetSize((width * scale).roundToInt().coerceAtLeast(1),
                     (height * scale).roundToInt().coerceAtLeast(1))
             }
-        }
+        } }
         try {
             if (bitmap.colorSpace != extendedSrgb && bitmap.colorSpace != srgb)
                 throw IOException("无法转换照片色彩空间")
