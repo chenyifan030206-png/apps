@@ -67,6 +67,14 @@ public:
             (info_.flags & ANDROID_BITMAP_FLAGS_ALPHA_MASK) == ANDROID_BITMAP_FLAGS_ALPHA_PREMUL;
         if (info_.format == ANDROID_BITMAP_FORMAT_RGBA_8888) {
             const auto* p = row + 4 * x;
+            if (!has_alpha) {
+                static const auto decoded = [] {
+                    std::array<float, 256> values{};
+                    for (size_t i = 0; i < values.size(); ++i) values[i] = decode_srgb(float(i) / 255.f);
+                    return values;
+                }();
+                return working_pixel({decoded[p[0]], decoded[p[1]], decoded[p[2]]}, 1.f, false, true);
+            }
             return working_pixel({p[0] / 255.f, p[1] / 255.f, p[2] / 255.f},
                 has_alpha ? p[3] / 255.f : 1.f, premultiplied);
         }

@@ -204,7 +204,7 @@ jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, const 
                        int codec, int quality, const WatermarkInput* mark) {
     const auto image = [&] {
         const NativeTrace trace("qy.export.base_prepare");
-        return OutputImage<Frame>(frame, edits);
+        return OutputImage<Frame>(frame, edits, false, true);
     }();
     if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality);
     return encode_frame(env, image, path, codec, quality);

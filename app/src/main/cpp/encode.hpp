@@ -95,13 +95,15 @@ inline Crop plane_crop(Crop plane, const std::array<float,4>& edges) {
 template<class Frame>
 class OutputImage {
 public:
-    OutputImage(const Frame& frame, const Parameters& edits, bool cache_preview_samples = false)
+    OutputImage(const Frame& frame, const Parameters& edits, bool cache_preview_samples = false, bool cache_export_samples = false)
         : frame_(frame), edits_(edits), matrix_(display_matrix(edits.ev, edits.warmth, edits.tint)), processor_(edits.pro),
           local_(edits.pro), source_(custom_crop(centered_crop(frame.width, frame.height, edits.crop),local_)),
-          plane_(rotate_bounds(source_,local_.turns())), exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
+          plane_(rotate_bounds(source_,local_.turns())), transform_(local_.prepare_source(source_.w,source_.h)), exponent_(std::exp2(.55f * edits.contrast)), transformed_(local_.transform()),
           limit_gamut_(edits.destination == 0 || processor_.active() || local_.has_layers()),
-          samples_(cache_preview_samples && !transformed_ && (processor_.samples_neighbors() || local_.samples_neighbors())
+          samples_((cache_preview_samples || cache_export_samples) && !transformed_ &&
+                   (processor_.samples_neighbors() || local_.samples_neighbors())
               ? size_t(frame.width) * std::min(frame.height, cache_rows) : 0),
+          spatial_samples_(cache_export_samples && transformed_ ? sample_block_count * sample_block_area : 0),
           crop(plane_crop(plane_,local_.output_crop)), alpha(frame.has_alpha), destination(edits.destination) {}
     Pixel pixel(int x, int y) const {
         const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
@@ -132,16 +134,20 @@ private:
     professional::Processor processor_;
     local_edits::Edits local_;
     const Crop source_, plane_;
+    const local_edits::Edits::SourceTransform transform_;
     const float exponent_;
     const bool transformed_, limit_gamut_;
     // Preview scanlines revisit the same source pixels for neighborhood effects.
     static constexpr int cache_rows = 64;
-    struct Sample { Pixel pixel{}; int row = -1; };
-    mutable std::vector<Sample> samples_;
+    static constexpr int sample_block_edge = 16;
+    static constexpr int sample_block_area = sample_block_edge * sample_block_edge;
+    static constexpr int sample_block_count = 512;
+    struct Sample { Pixel pixel{}; int address = -1; };
+    mutable std::vector<Sample> samples_, spatial_samples_;
 
     Pixel original_pixel(int x, int y, float& fx, float& fy) const {
         const float u=(crop.x+x+.5f)/plane_.w, v=(crop.y+y+.5f)/plane_.h;
-        const auto mapped=transformed_?local_.source(u,v,source_.w,source_.h):
+        const auto mapped=transformed_?transform_.at(u,v):
             std::array<float,2>{float(x+crop.x),float(y+crop.y)};
         fx=std::clamp(mapped[0]+source_.x,0.f,float(frame_.width-1));
         fy=std::clamp(mapped[1]+source_.y,0.f,float(frame_.height-1));
@@ -166,12 +172,20 @@ private:
     }
 
     Pixel base_pixel(int x, int y) const {
-        Sample* cached = samples_.empty() ? nullptr : &samples_[size_t(y % cache_rows) * frame_.width + x];
-        if (cached && cached->row == y) return cached->pixel;
+        Sample* cached = nullptr;
+        const int address = y * frame_.width + x;
+        if (!samples_.empty()) {
+            cached = &samples_[size_t(y % cache_rows) * frame_.width + x];
+        } else if (!spatial_samples_.empty()) {
+            const int block = (x / sample_block_edge + 241 * (y / sample_block_edge)) % sample_block_count;
+            cached = &spatial_samples_[size_t(block) * sample_block_area
+                + (y % sample_block_edge) * sample_block_edge + x % sample_block_edge];
+        }
+        if (cached && cached->address == address) return cached->pixel;
         auto p = frame_.pixel(x, y);
         p.rgb = display_linear_with_exponent(multiply(matrix_, p.rgb), exponent_, edits_.shadows,
             edits_.highlights, frame_.scene_referred, limit_gamut_);
-        if (cached) *cached = {p, y};
+        if (cached) *cached = {p, address};
         return p;
     }
 public:
