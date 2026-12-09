@@ -163,7 +163,7 @@ private fun Studio(model: EditorModel) {
                             drawLine(tint, Offset(size.width * .75f, size.height * .25f), Offset(size.width * .75f, size.height), stroke)
                         }
                     }
-                    Button(onClick = { showExport = true }, enabled = !model.busy,
+                    Button(onClick = { showExport = true }, enabled = !model.busy && !model.exporting,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) { Text("导出") }
                     Box {
                         TextButton(onClick = { more = true }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("⋯") }
@@ -202,6 +202,9 @@ private fun Studio(model: EditorModel) {
             if (!inEditor && model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (!inEditor && model.status.isNotEmpty()) Text(model.status, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
                 maxLines = 2, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (model.exporting && cropEntry == null) {
+            ExportProgress(model, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 58.dp))
         }
         cropEntry?.takeIf { inEditor && it.first === frame }?.let { (source, committed) ->
             Box(Modifier.fillMaxSize().background(colors.background).pointerInput(Unit) {
@@ -274,6 +277,12 @@ private fun Studio(model: EditorModel) {
         confirmButton = {
             TextButton(onClick = {
                 showExport = false
+                model.export(null, model.exportFormat)
+            }) { Text("保存到相册") }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                showExport = false
                 val format = model.exportFormat
                 val name = model.title.substringBeforeLast('.') + "-清影." + format.extension
                 when (format) {
@@ -282,7 +291,21 @@ private fun Studio(model: EditorModel) {
                     ExportFormat.TIFF -> tiffExport.launch(name)
                 }
             }) { Text("选择保存位置") }
-        },
-        dismissButton = { TextButton(onClick = { showExport = false }) { Text("取消") } }
+        }
     )
+}
+
+@Composable
+private fun ExportProgress(model: EditorModel, modifier: Modifier) {
+    Surface(modifier, shape = MaterialTheme.shapes.small, tonalElevation = 6.dp) {
+        Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.widthIn(min = 140.dp, max = 245.dp)) {
+                Text(model.exportMessage, style = MaterialTheme.typography.bodySmall)
+                val percent = model.exportPercent
+                if (percent < 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+            }
+            TextButton(onClick = model::cancelExport, enabled = model.exportCanCancel) { Text("取消导出") }
+        }
+    }
 }

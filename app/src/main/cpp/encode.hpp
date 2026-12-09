@@ -359,8 +359,8 @@ bool write_png(const Image& image, FILE* file, ExportRowTimings& timing, int wor
 }
 
 template<class Image>
-bool write_tiff(const Image& image, const char* path, ExportRowTimings& timing, int workers, ExportControl* control) {
-    const auto file = open_tiff(path, "w");
+bool write_tiff(const Image& image, const char* path, int fd, ExportRowTimings& timing, int workers, ExportControl* control) {
+    const auto file = open_output_tiff(path, fd);
     if (!file) return false;
     auto* tiff = file.get();
     const auto& crop = image.crop;

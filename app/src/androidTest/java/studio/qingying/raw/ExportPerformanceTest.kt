@@ -20,6 +20,11 @@ class ExportPerformanceTest {
         val professional = args.getString("exportProfessional") == "true"
         val edits = if (professional) Edits(ev = .27f, geometry = Geometry(angle = 3.48f),
             pro = Pros().set(Control.Texture, .45f).set(Control.Dehaze, .38f).set(Control.Clarity, .2f)) else Edits(ev = .27f)
+        val retain = args.getString("exportEvidence") == "true"
+        val evidence = File(context.filesDir, "v24-export-evidence")
+        if (retain) evidence.mkdirs()
+        val legacyMethod = if (args.getString("exportBaselineAbi") == "true")
+            PhotoFile::class.java.declaredMethods.single { it.name == "export" } else null
         for (fixture in fixtures) {
             val input = File(context.filesDir, fixture)
             assertTrue("Missing export fixture $fixture", input.isFile)
@@ -28,7 +33,10 @@ class ExportPerformanceTest {
                 val output = File.createTempFile("qy-export-bench", ".${format.extension}", context.cacheDir)
                 try {
                     val start = SystemClock.elapsedRealtimeNanos()
-                    val size = source.export(output, edits, format, 95, ExportSpace.P3)
+                    val size = if (legacyMethod != null) {
+                        legacyMethod.invoke(source, output, edits, format, 95, ExportSpace.P3, null, null, null) as IntArray
+                    } else source.export(output, edits, format, 95, ExportSpace.P3,
+                        tileCache = if (args.getString("exportUseTileCache") == "true") context.cacheDir else null)
                     assertTrue(output.length() > 0)
                     if (format != ExportFormat.TIFF) {
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -46,6 +54,7 @@ class ExportPerformanceTest {
                             digest.update(buffer, 0, count)
                         }
                     }
+                    if (retain) output.copyTo(File(evidence, "$fixture-${format.name}"), overwrite = true)
                     val hash = digest.digest().joinToString("") { "%02x".format(it) }
                     Log.i("QyExportTest", "${BuildConfig.SOURCE_SHA},$fixture,$format,$professional,${trial + 1}," +
                         "${size[0]},${size[1]},${output.length()},$elapsed,$hash")

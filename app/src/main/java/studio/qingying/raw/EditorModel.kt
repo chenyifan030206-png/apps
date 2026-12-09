@@ -19,9 +19,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONArray
@@ -89,8 +91,12 @@ internal object NativeRaw {
     external fun filePreview(path: String, kind: Int, edge: Int = 1400): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?,
-                             workers: Int, task: Long): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, watermark: ExportWatermark?,
+                             workers: Int, task: Long, rasterFd: Int, outputFd: Int): IntArray
+    external fun createExportTask(): Long
+    external fun cancelExportTask(task: Long)
+    external fun closeExportTask(task: Long)
+    external fun exportProgress(task: Long): Int
     external fun createPreviewSource(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean): Long
     external fun closePreviewSource(source: Long)
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
@@ -509,7 +515,7 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
                     Triple(name, photo, frame)
                 }
                 if (openGeneration != request) return@launch
-                input?.file?.delete()
+                input?.retireStagedFile()
                 source = uri
                 editorSequence = if (uri.toString() in sequence) sequence else listOf(uri.toString())
                 input = loaded.second
@@ -875,110 +881,120 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
         refreshHistory()
     }
 
-    fun export(uri: Uri, format: ExportFormat) {
-        val file = input ?: return
-        if (busy || uri == source) return
-        finishEdit()
-        val p = edits
-        val exportQuality = quality
-        val space = exportSpace
-        val mark = watermark
-        val editorProxy = proxy
-        busy = true
-        status = "正在渲染并导出照片…"
-        viewModelScope.launch {
-            try {
-                val dimensions = withContext(Dispatchers.IO) {
-                    val temp = File.createTempFile("rawstudio-", ".${format.extension}", cache)
-                    try {
-                        val start = System.nanoTime()
-                        val logo = if (mark.enabled) readLogo(mark.logo) else null
-                        val size = try { file.export(temp, p, format, exportQuality, space, mark, logo, editorProxy) }
-                        finally { logo?.recycle() }
-                        val stream = resolver.openOutputStream(uri, "w") ?: throw IOException("目标不可写")
-                        stream.use { to -> temp.inputStream().use { it.copyTo(to) } }
-                        android.util.Log.i("RawStudio", "${format.title} ${size.joinToString("x")} in ${(System.nanoTime() - start) / 1_000_000} ms")
-                        size
-                    } finally {
-                        temp.delete()
+    private var exportTask by mutableStateOf<ExportTask?>(null)
+    val exporting: Boolean get() = exportTask != null
+    var exportMessage by mutableStateOf("")
+        private set
+    var exportPercent by mutableIntStateOf(-1)
+        private set
+    var exportCanCancel by mutableStateOf(true)
+        private set
+
+    fun cancelExport() {
+        exportTask?.cancel()
+    }
+
+    private fun runExport(total: Int, work: (ExportTask) -> String) {
+        val task = ExportTask()
+        exportTask = task
+        exportPercent = -1
+        exportCanCancel = true
+        exportMessage = "正在读取原图"
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val updates = launch {
+                while (true) {
+                    val progress = task.progress()
+                    exportCanCancel = !task.saving && !task.signal.isCanceled
+                    exportPercent = when {
+                        task.saving -> -1
+                        progress < 0 -> -1
+                        else -> (100 * task.completedPhotos + progress) / total
                     }
+                    exportMessage = when {
+                        task.signal.isCanceled -> "正在取消导出"
+                        task.saving -> "正在保存"
+                        progress < 0 -> "正在读取原图"
+                        else -> "正在显影与编码 · $exportPercent%"
+                    }
+                    delay(200)
                 }
-                status = "${format.title} 已保存 · ${dimensions[0]} × ${dimensions[1]}"
+            }
+            try {
+                status = withContext(ExportEngine.dispatcher + NonCancellable) { work(task) }
             } catch (cancelled: CancellationException) {
+                task.cancel()
                 throw cancelled
             } catch (error: Exception) {
-                status = "导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
+                status = if (task.signal.isCanceled) "已取消导出"
+                    else "导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
             } finally {
-                busy = false
+                updates.cancel()
+                task.close()
+                exportTask = null
+            }
+        }
+    }
+
+    fun export(uri: Uri?, format: ExportFormat) {
+        val file = input ?: return
+        if (busy || exporting || (uri != null && uri == source)) return
+        finishEdit()
+        val label = title.substringBeforeLast('.') + "-清影." + format.extension
+        val request = ExportRequest(file, label, edits, format, quality, exportSpace, watermark)
+        val lease = file.retainForExport()
+        runExport(1) { task ->
+            lease.use {
+                val dimensions = ExportEngine.save(request, resolver, cache, uri, task)
+                "${format.title} 已保存 · ${dimensions[0]} × ${dimensions[1]}"
             }
         }
     }
 
     fun exportWatermarkedBatch(selection: List<String>, directory: Uri, replaceExisting: Boolean) {
-        if (busy || selection.isEmpty()) return
+        if (busy || exporting || selection.isEmpty()) return
         finishEdit()
         val mark = watermark.copy(enabled = true)
         val perPhoto = selection.associateWith { id ->
-            val previous = store.getString("watermark-photo:$id", null)?.let(WatermarkSpec::read)
+            val prior = store.getString("watermark-photo:$id", null)?.let(WatermarkSpec::read)
             val defaults = if (id == source?.toString()) mark else mark.copy(cameraOverride = "", settingsOverride = "")
-            if (replaceExisting || previous == null) defaults else previous.copy(enabled = true)
+            if (replaceExisting || prior == null) defaults else prior.copy(enabled = true)
         }
+        val snapshots = selection.associateWith { id -> editSaver.get(id) ?: Edits() }
         val edit = store.edit()
         perPhoto.forEach { (id, spec) -> edit.putString("watermark-photo:$id", spec.encode()) }
         edit.apply()
         val format = exportFormat
         val compression = quality
         val space = exportSpace
-        busy = true
-        status = "正在批量导出 ${selection.size} 张照片…"
-        viewModelScope.launch {
-            try {
-                val count = withContext(Dispatchers.IO) {
-                    val parent = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory))
-                    val logo = readLogo(mark.logo)
+        runExport(selection.size) { task ->
+            val parent = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory))
+            var saved = 0
+            for (id in selection) {
+                task.signal.throwIfCanceled()
+                try {
+                    val (name, original) = stagePhoto(Uri.parse(id))
                     try {
-                        var saved = 0
-                        for (id in selection) {
-                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                            try {
-                                val (name, original) = stagePhoto(Uri.parse(id))
-                                try {
-                                    val file = PhotoFile.identify(original, name)
-                                    val edits = editSaver.get(id) ?: Edits()
-                                    val spec = perPhoto.getValue(id)
-                                    val asset = if (spec.logo == mark.logo) logo else readLogo(spec.logo)
-                                    val temp = File.createTempFile("watermark-", ".${format.extension}", cache)
-                                    try {
-                                        try { file.export(temp, edits, format, compression, space, spec, asset) }
-                                        finally { if (asset !== logo) asset?.recycle() }
-                                        val label = name.substringBeforeLast('.') + "-清影." + format.extension
-                                        val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
-                                            ?: throw IOException("无法创建目标照片")
-                                        try {
-                                            val stream = resolver.openOutputStream(output, "w") ?: throw IOException("目标不可写")
-                                            stream.use { sink -> temp.inputStream().use { it.copyTo(sink) } }
-                                            saved++
-                                        } catch (error: Exception) {
-                                            runCatching { DocumentsContract.deleteDocument(resolver, output) }
-                                            throw error
-                                        }
-                                    } finally { temp.delete() }
-                                } finally { original.delete() }
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (error: Exception) {
-                                android.util.Log.w("RawStudio", "批量导出单张失败", error)
-                            }
+                        val file = PhotoFile.identify(original, name)
+                        val label = name.substringBeforeLast('.') + "-清影." + format.extension
+                        val request = ExportRequest(file, label, snapshots.getValue(id), format, compression, space, perPhoto.getValue(id))
+                        val output = DocumentsContract.createDocument(resolver, parent, format.mimeType, label)
+                            ?: throw IOException("无法创建目标照片")
+                        try {
+                            ExportEngine.save(request, resolver, cache, output, task)
+                            saved++
+                        } catch (error: Exception) {
+                            runCatching { DocumentsContract.deleteDocument(resolver, output) }
+                            throw error
                         }
-                        saved
-                    } finally { logo?.recycle() }
+                    } finally { original.delete() }
+                } catch (error: Exception) {
+                    if (task.signal.isCanceled) throw error
+                    android.util.Log.w("RawStudio", "批量导出单张失败", error)
                 }
-                status = "批量导出完成 · 已保存 $count/${selection.size}"
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                status = "批量导出失败 · ${error.localizedMessage ?: error.javaClass.simpleName}"
-            } finally { busy = false }
+                task.completedPhotos++
+                task.saving = false
+            }
+            "批量导出完成 · 已保存 $saved/${selection.size}"
         }
     }
 
@@ -1096,6 +1112,8 @@ internal class EditorModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        cancelExport()
+        input?.retireStagedFile()
         editSaver.close()
         super.onCleared()
     }

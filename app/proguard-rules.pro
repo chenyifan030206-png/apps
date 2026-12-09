@@ -9,3 +9,5 @@
 -dontwarn com.google.auto.value.extension.memoized.Memoized
 -dontwarn com.google.mediapipe.proto.CalculatorProfileProto$CalculatorProfile
 -dontwarn com.google.mediapipe.proto.GraphTemplateProto$CalculatorGraphTemplate
+
+-keep class studio.qingying.raw.ExportWatermark { public android.graphics.Bitmap build(int,int); public float[] packet(); }

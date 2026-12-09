@@ -3,6 +3,9 @@ package studio.qingying.raw
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import java.security.MessageDigest
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -28,34 +31,89 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         if (kind == ANDROID) withBitmap(null, work = ::write) else write(null)
     }
 
+    private var exportReaders = 0
+    private var retired = false
+
+    @Synchronized fun retainForExport(): AutoCloseable {
+        check(!retired)
+        exportReaders++
+        return AutoCloseable {
+            synchronized(this) {
+                exportReaders--
+                if (retired && exportReaders == 0) file.delete()
+            }
+        }
+    }
+
+    @Synchronized fun retireStagedFile() {
+        retired = true
+        if (exportReaders == 0) file.delete()
+    }
+
+    private var sourceFingerprint: Triple<Long, Long, String>? = null
+    fun fingerprint(signal: CancellationSignal): String {
+        val length = file.length()
+        val modified = file.lastModified()
+        synchronized(this) {
+            sourceFingerprint?.takeIf { it.first == length && it.second == modified }?.let { return it.third }
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                signal.throwIfCanceled()
+                val size = input.read(buffer)
+                if (size < 0) break
+                digest.update(buffer, 0, size)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }
+        if (length != file.length() || modified != file.lastModified()) throw IOException("原始照片在读取时变化")
+        synchronized(this) { sourceFingerprint = Triple(length, modified, hash) }
+        return hash
+    }
+
     val metadata: ShotMetadata by lazy { ShotMetadata.read(file) }
 
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,
                space: ExportSpace = ExportSpace.SRGB, watermark: WatermarkSpec? = null,
-               logo: Bitmap? = null, editorProxy: Proxy? = null, workers: Int = 2, task: Long = 0): IntArray {
-        val layer = editorTrace("qy.export.watermark_layout") { watermark?.takeIf { it.enabled }?.let { spec ->
-            val proxy = editorProxy ?: preview(720)
-            val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
-            val bounds = edits.geometry.outputBounds(crop)
-            val width = bounds[2]
-            val height = bounds[3]
-            WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
-        } }
-        fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
+               logo: Bitmap? = null, workers: Int = 2, task: Long = 0, tileCache: File? = null,
+               cancellation: CancellationSignal = CancellationSignal(), target: ParcelFileDescriptor? = null): IntArray {
+        val builder = watermark?.takeIf { it.enabled }?.let { ExportWatermark(it, metadata, logo) }
+        fun write(bitmap: Bitmap?, raster: Int = -1) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
             edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(),
-            space.ordinal, layer?.stamp, layer?.packet(), workers, task)
+            space.ordinal, builder, workers, task, raster, target?.fd ?: -1)
         return editorTrace("qy.export.total_native_and_metadata") {
             try {
-                val size = if (kind == ANDROID) withBitmap(null, exportDecode = true, work = ::write) else write(null)
+                cancellation.throwIfCanceled()
+                val lease = tileCache?.let { editorTrace("qy.export.full_source_lookup") {
+                    openExistingFullSource(this, it, cancellation)
+                } }
+                val size = lease.use { source ->
+                    if (source != null) {
+                        val cached = write(null, source.fd)
+                        if (cached.isNotEmpty()) cached else exportOriginal(::write)
+                    } else exportOriginal(::write)
+                }
+                cancellation.throwIfCanceled()
                 if (watermark?.keepExif == true && format != ExportFormat.TIFF)
-                    editorTrace("qy.export.metadata") { copyOutputExif(file, output, size) }
+                    editorTrace("qy.export.metadata") {
+                        if (target == null) copyOutputExif(file, output, size)
+                        else {
+                            android.system.Os.lseek(target.fileDescriptor, 0, android.system.OsConstants.SEEK_SET)
+                            copyOutputExif(file, androidx.exifinterface.media.ExifInterface(target.fileDescriptor), size)
+                        }
+                    }
                 size
             } finally {
-                editorTrace("qy.export.cleanup") { layer?.stamp?.recycle() }
+                editorTrace("qy.export.cleanup") { builder?.close() }
             }
         }
     }
+
+    private fun exportOriginal(write: (Bitmap?, Int) -> IntArray): IntArray =
+        if (kind == ANDROID) withBitmap(null, exportDecode = true) { write(it, -1) } else write(null, -1)
 
     private inline fun <T> withBitmap(maxEdge: Int?, exportDecode: Boolean = false, work: (Bitmap) -> T): T {
         val extendedSrgb = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB)

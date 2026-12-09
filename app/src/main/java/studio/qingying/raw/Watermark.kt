@@ -259,13 +259,16 @@ internal object WatermarkLayout {
 }
 
 
-internal fun copyOutputExif(input: File, output: File, dimensions: IntArray) {
+internal fun copyOutputExif(input: File, output: File, dimensions: IntArray) =
+    copyOutputExif(input, ExifInterface(output.absolutePath), dimensions)
+
+internal fun copyOutputExif(input: File, output: ExifInterface, dimensions: IntArray) {
     val source = runCatching { ExifInterface(input.absolutePath) }.getOrNull() ?: return
     val tags = listOf(ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_LENS_MODEL,
         ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME,
         ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
         "ExposureBiasValue", "ExposureProgram", "MeteringMode", "Flash", "WhiteBalance", "Artist", "Copyright")
-    ExifInterface(output.absolutePath).apply {
+    output.apply {
         for (tag in tags) source.getAttribute(tag)?.let { setAttribute(tag, it) }
         setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
         setAttribute(ExifInterface.TAG_IMAGE_WIDTH, dimensions[0].toString())
@@ -278,3 +281,26 @@ internal fun copyOutputExif(input: File, output: File, dimensions: IntArray) {
 
 internal fun readLogo(path: String): Bitmap? =
     path.takeIf(String::isNotBlank)?.let { android.graphics.BitmapFactory.decodeFile(it) }
+
+
+/** Called by the encoder after it knows the cropped full-resolution dimensions. */
+internal class ExportWatermark(
+    private val spec: WatermarkSpec,
+    private val metadata: ShotMetadata,
+    private val logo: Bitmap?
+) : AutoCloseable {
+    private var layout: WatermarkLayer? = null
+
+    fun build(width: Int, height: Int): Bitmap {
+        val result = WatermarkLayout.build(spec, metadata, width, height, logo, export = true)
+        layout = result
+        return result.stamp
+    }
+
+    fun packet(): FloatArray = checkNotNull(layout).packet()
+
+    override fun close() {
+        layout?.stamp?.recycle()
+        layout = null
+    }
+}
