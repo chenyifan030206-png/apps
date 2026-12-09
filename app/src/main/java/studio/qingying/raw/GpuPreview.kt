@@ -69,7 +69,9 @@ internal class GpuPreview(context: Context, detailCapability: (Boolean) -> Unit,
 
 internal data class PreviewState(val frame: Proxy, val edits: Edits, val zoom: Float, val panX: Float, val panY: Float, val region: CanvasRegion)
 
-internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit = {}, private val failed: () -> Unit) : GLSurfaceView.Renderer {
+internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit = {},
+                               private val trackLegacyFence: Boolean = true,
+                               private val failed: () -> Unit) : GLSurfaceView.Renderer {
     @Volatile var state: PreviewState? = null
     private var uploaded: Proxy? = null
     private data class ColorPipeline(val program: Int, val locations: IntArray, val professional: GpuProfessional)
@@ -262,7 +264,7 @@ internal class PreviewRenderer(private val detailCapability: (Boolean) -> Unit =
                 }
             }
             GL.glDisable(GL.GL_SCISSOR_TEST)
-            if (Trace.isEnabled()) {
+            if (trackLegacyFence && Trace.isEnabled()) {
                 val revision = ++submittedRevision
                 editorCounter("qy.gpu_submit_revision", revision)
                 if (completionFence == 0L) {
