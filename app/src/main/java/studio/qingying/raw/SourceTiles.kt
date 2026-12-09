@@ -69,6 +69,9 @@ internal data class SourceSession(
     }
 }
 
+internal fun Edits.supportsJpegRegion(): Boolean =
+    crop == 0 && geometry == Geometry() && canUseGpuPreview() && !hasGpuNeighborhood() && pro[Control.Vignette] == 0f
+
 internal class NativeTileProvider private constructor(
     private val photo: PhotoFile,
     private val cacheFile: File?,
@@ -113,7 +116,7 @@ internal class NativeTileProvider private constructor(
         fun open(photo: PhotoFile, cacheDirectory: File, fingerprint: String, orientation: Int,
                  edits: Edits, signal: CancellationSignal): NativeTileProvider {
             if (photo.format == "JPEG" && orientation <= ExifInterface.ORIENTATION_NORMAL &&
-                edits.crop == 0 && edits.geometry == Geometry() && edits.canUseGpuPreview()) {
+                edits.supportsJpegRegion()) {
                 val meta = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(photo.file.absolutePath, meta)
                 if (meta.outWidth > 0 && meta.outHeight > 0 && meta.outColorSpace?.isSrgb == true)

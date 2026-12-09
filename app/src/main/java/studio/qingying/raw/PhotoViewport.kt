@@ -142,7 +142,8 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
         value = tileWork { snapshot.renderMaskOverlay(small, 0, it, 640) }
     }
     val showCoverage = !before && model.effectiveOverlayMask() == coverageLayer?.id && coverageLayer != null
-    val displayOnGpu = !fallback && edits.canUseGpuPreview()
+    var detailOnGpu by remember { mutableStateOf(false) }
+    val displayOnGpu = !fallback && edits.canUseGpuPreview(detailOnGpu)
     var lastGpuEdits by remember(frame) { mutableStateOf(Edits(crop = edits.crop)) }
     SideEffect { if (displayOnGpu) lastGpuEdits = edits }
     val bitmap by rememberCpuPreview(frame, if (displayOnGpu) null else PreviewRequest(edits, model.dragPreview))
@@ -162,7 +163,7 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
         if (!fallback) {
             var surface by remember { mutableStateOf<GpuPreview?>(null) }
             AndroidView(factory = {
-                GpuPreview(it) { fallback = true }.also { view -> surface = view }
+                GpuPreview(it, { detailOnGpu = it }) { fallback = true }.also { view -> surface = view }
             }, update = {
                 val window = currentRegion(surfaceSize)
                 editorTrace("qy.viewport_update") {

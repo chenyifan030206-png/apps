@@ -68,7 +68,7 @@ internal fun DetailTiles(
     val context = LocalContext.current
     var retry by remember(photo) { mutableIntStateOf(0) }
     val mayPrepare = navigation.actualPixels || navigation.zoom >= 2.25f
-    val useRegionDecoder = edits.canUseGpuPreview() && edits.crop == 0 && edits.geometry == Geometry()
+    val useRegionDecoder = edits.supportsJpegRegion()
     val session by key(photo, mayPrepare, useRegionDecoder, retry) { produceState<Result<SourceSession>?>(null) {
         value = null
         if (mayPrepare) {
