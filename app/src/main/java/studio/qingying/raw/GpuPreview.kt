@@ -38,6 +38,11 @@ internal data class CanvasRegion(val left: Float, val top: Float, val width: Flo
     }
 }
 
+internal enum class PreviewRoute { DIRECT, BLIT, QUAD }
+internal object PreviewRouteSelection {
+    var selected: PreviewRoute = PreviewRoute.BLIT
+}
+
 internal class GpuPreview(context: Context, failed: () -> Unit) : GLSurfaceView(context) {
     private val renderer = PreviewRenderer { post { failed() } }
 
@@ -63,6 +68,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
     @Volatile var state: PreviewState? = null
     private var uploaded: Proxy? = null
     private var program = 0
+    private var quadProgram = 0
     private var submittedEdits: Edits? = null
     private lateinit var professional: GpuProfessional
     private var texture = 0
@@ -93,6 +99,7 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             completionFence = 0L
             program = editorTrace("qy.pipeline_create") { link(vertexSource, fragmentSource) }
             professional = GpuProfessional(program)
+            quadProgram = 0
             val status = IntArray(1)
             val layers = IntArray(2)
             val framebuffers = IntArray(2)
@@ -183,7 +190,8 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             val neutral = neutralEdits[p.crop.coerceIn(0, neutralEdits.lastIndex)]
             val layer = if (p == neutral || (p.geometry != Geometry() && p == neutral.copy(geometry = p.geometry)))
                 original else developed
-            prepare(layer, current.frame, p, bounds, targetWidth, targetHeight)
+            val route = PreviewRouteSelection.selected
+            if (route != PreviewRoute.DIRECT) prepare(layer, current.frame, p, bounds, targetWidth, targetHeight)
 
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
             GL.glClearColor(0.063f, 0.063f, 0.063f, 1f)
@@ -197,14 +205,34 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
             GL.glEnable(GL.GL_SCISSOR_TEST)
             GL.glScissor(region.left.roundToInt(), (height - region.top - region.height).roundToInt(),
                 region.width.roundToInt().coerceAtLeast(1), region.height.roundToInt().coerceAtLeast(1))
-            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, layer.framebuffer)
             editorTrace("qy.gpu_submit") {
-                GL.glBlitFramebuffer(0, 0, layer.width, layer.height,
-                    (centerX - displayWidth * .5f).roundToInt(), (centerY - displayHeight * .5f).roundToInt(),
-                    (centerX + displayWidth * .5f).roundToInt(), (centerY + displayHeight * .5f).roundToInt(),
-                    GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR)
+                editorCounter("qy.preview_route", route.ordinal.toLong())
+                when (route) {
+                    PreviewRoute.BLIT -> {
+                        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, layer.framebuffer)
+                        GL.glBlitFramebuffer(0, 0, layer.width, layer.height,
+                            (centerX - displayWidth * .5f).roundToInt(), (centerY - displayHeight * .5f).roundToInt(),
+                            (centerX + displayWidth * .5f).roundToInt(), (centerY + displayHeight * .5f).roundToInt(),
+                            GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR)
+                        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
+                    }
+                    PreviewRoute.DIRECT, PreviewRoute.QUAD -> {
+                        val placement = if (route == PreviewRoute.DIRECT) {
+                            inputs(current.frame, p, bounds)
+                            locations[7]
+                        } else {
+                            if (quadProgram == 0) quadProgram = link(vertexSource, quadSource)
+                            GL.glUseProgram(quadProgram)
+                            GL.glBindTexture(GL.GL_TEXTURE_2D, layer.texture)
+                            GL.glGetUniformLocation(quadProgram,"placement")
+                        }
+                        GL.glViewport(0, 0, width, height)
+                        GL.glUniform4f(placement,displayWidth/width,displayHeight/height,
+                            2f*centerX/width-1f,2f*centerY/height-1f)
+                        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
+                    }
+                }
             }
-            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
             GL.glDisable(GL.GL_SCISSOR_TEST)
             if (Trace.isEnabled()) {
                 val revision = ++submittedRevision
@@ -242,37 +270,41 @@ internal class PreviewRenderer(private val failed: () -> Unit) : GLSurfaceView.R
         if (layer.frame === frame && layer.edits == edits) return
         editorTrace("qy.gpu_develop") {
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, layer.framebuffer)
-            GL.glUseProgram(program)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
-            if (submittedEdits != edits) {
-                val matrix = NativeRaw.matrix(edits.ev, edits.warmth, edits.tint)
-                for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
-                GL.glUniform3f(locations[3], edits.contrast, edits.shadows, edits.highlights)
-                val pro = edits.pro
-                GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
-                GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
-                    pro[Control.ToneLights], pro[Control.ToneHighlights])
-                GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
-                professional.update(pro)
-                submittedEdits = edits
-            }
-            GL.glUniform4f(locations[4], bounds[0].toFloat(), bounds[1].toFloat(), bounds[2].toFloat(), bounds[3].toFloat())
-            val geometry = edits.geometry
-            GL.glUniform4f(locations[11], geometry.angle, geometry.perspectiveX, geometry.perspectiveY, geometry.radial)
-            GL.glUniform3i(locations[12], geometry.turns and 3, if (geometry.flipX) 1 else 0, if (geometry.flipY) 1 else 0)
-            val output = geometry.outputBounds(bounds)
-            val rotated = (geometry.turns and 1) != 0
-            val pw = bounds[if (rotated) 3 else 2].toFloat()
-            val ph = bounds[if (rotated) 2 else 3].toFloat()
-            GL.glUniform4f(locations[13], output[0] / pw, output[1] / ph, output[2] / pw, output[3] / ph)
-            GL.glUniform1i(locations[5], 0)
-            GL.glUniform1i(locations[6], if (frame.sceneReferred) 1 else 0)
+            inputs(frame, edits, bounds)
             GL.glUniform4f(locations[7], 1f, 1f, 0f, 0f)
             GL.glViewport(0, 0, targetWidth, targetHeight)
             GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
             layer.frame = frame
             layer.edits = edits
         }
+    }
+
+    private fun inputs(frame: Proxy, edits: Edits, bounds: IntArray) {
+        GL.glUseProgram(program)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
+        if (submittedEdits != edits) {
+            val matrix = NativeRaw.matrix(edits.ev, edits.warmth, edits.tint)
+            for (row in 0..2) GL.glUniform3fv(locations[row], 1, matrix, row * 3)
+            GL.glUniform3f(locations[3], edits.contrast, edits.shadows, edits.highlights)
+            val pro = edits.pro
+            GL.glUniform3f(locations[8], pro[Control.Whites], pro[Control.Blacks], pro[Control.Compression])
+            GL.glUniform4f(locations[9], pro[Control.ToneShadows], pro[Control.ToneDarks],
+                pro[Control.ToneLights], pro[Control.ToneHighlights])
+            GL.glUniform2f(locations[10], pro[Control.Saturation], pro[Control.Vibrance])
+            professional.update(pro)
+            submittedEdits = edits
+        }
+        GL.glUniform4f(locations[4], bounds[0].toFloat(), bounds[1].toFloat(), bounds[2].toFloat(), bounds[3].toFloat())
+        val geometry = edits.geometry
+        GL.glUniform4f(locations[11], geometry.angle, geometry.perspectiveX, geometry.perspectiveY, geometry.radial)
+        GL.glUniform3i(locations[12], geometry.turns and 3, if (geometry.flipX) 1 else 0, if (geometry.flipY) 1 else 0)
+        val output = geometry.outputBounds(bounds)
+        val rotated = (geometry.turns and 1) != 0
+        val pw = bounds[if (rotated) 3 else 2].toFloat()
+        val ph = bounds[if (rotated) 2 else 3].toFloat()
+        GL.glUniform4f(locations[13], output[0] / pw, output[1] / ph, output[2] / pw, output[3] / ph)
+        GL.glUniform1i(locations[5], 0)
+        GL.glUniform1i(locations[6], if (frame.sceneReferred) 1 else 0)
     }
 
     private fun link(vertexCode: String, fragmentCode: String): Int {
@@ -319,6 +351,14 @@ void main() {
     gl_Position = vec4(p * placement.xy + placement.zw, 0.0, 1.0);
     uv = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
 }
+"""
+
+private const val quadSource = """#version 300 es
+precision highp float;
+uniform sampler2D image;
+in vec2 uv;
+out vec4 color;
+void main() { color = texture(image, vec2(uv.x,1.0-uv.y)); }
 """
 
 // Mirrors color.hpp; the three color matrix rows are generated by the native engine.

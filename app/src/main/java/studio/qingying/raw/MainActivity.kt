@@ -46,6 +46,10 @@ private val colors = darkColorScheme(primary = amber, onPrimary = Color(0xFF2117
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "benchmark" || BuildConfig.PROFILEABLE_BUILD)
+            intent.getStringExtra("qingyingPreviewRoute")?.let { name ->
+                PreviewRoute.entries.find { it.name == name }?.let { PreviewRouteSelection.selected = it }
+            }
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT), navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT))
         setContent {
             MaterialTheme(colorScheme = colors) {
