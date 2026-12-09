@@ -54,6 +54,12 @@ internal data class ViewportTransform(
     }
 }
 
+/** Tiles become the image owner only after the current request covers the complete view. */
+internal data class DetailFrameKey(
+    val sourceId: Long, val edits: Edits, val region: CanvasRegion, val width: Int, val height: Int,
+    val zoom: Float, val panX: Float, val panY: Float, val level: Int = 0
+)
+
 @Composable
 internal fun DetailTiles(
     photo: PhotoFile, edits: Edits, navigation: PhotoNavigation, region: CanvasRegion,
@@ -63,7 +69,7 @@ internal fun DetailTiles(
     var retry by remember(photo) { mutableIntStateOf(0) }
     val mayPrepare = navigation.actualPixels || navigation.zoom >= 2.25f
     val useRegionDecoder = edits.canUseGpuPreview() && edits.crop == 0 && edits.geometry == Geometry()
-    val session by produceState<Result<SourceSession>?>(null, photo, mayPrepare, useRegionDecoder, retry) {
+    val session by key(photo, mayPrepare, useRegionDecoder, retry) { produceState<Result<SourceSession>?>(null) {
         value = null
         if (mayPrepare) {
             try {
@@ -74,6 +80,7 @@ internal fun DetailTiles(
                 value = Result.failure(error)
             }
         }
+    }
     }
     val source = session?.getOrNull()
     val sourceArea = source?.let {
@@ -99,7 +106,8 @@ internal fun DetailTiles(
         transform.visibleTiles()
     } else emptyList()
     val areas = visible.toSet()
-    val latestTransform by rememberUpdatedState(transform)
+    val request = if (source != null && transform != null) DetailFrameKey(source.sessionId, edits,
+        region, transform.width, transform.height, transform.zoom, transform.panX, transform.panY) else null
     val loaded = remember(store, edits, retry) { mutableStateMapOf<TileArea, DetailTile>() }
     var renderError by remember(store, edits, retry) { mutableStateOf<Exception?>(null) }
     LaunchedEffect(store, edits, areas, retry) {
@@ -113,11 +121,14 @@ internal fun DetailTiles(
             renderError = error
         }
     }
+    val ready = request != null && areas.isNotEmpty() && areas.all(loaded::containsKey)
     Box(modifier) {
-        Canvas(Modifier.fillMaxSize()) {
-            val placement = latestTransform ?: return@Canvas
+        if (ready && transform != null) Canvas(Modifier.fillMaxSize()) {
+            val placement = transform
+            drawRect(photoBackground)
             clipRect(region.left, region.top, region.left + region.width, region.top + region.height) {
-                for ((area, tile) in loaded) {
+                for (area in visible) {
+                    val tile = loaded[area] ?: continue
                     val x = (placement.left + area.x * placement.scale).roundToInt()
                     val y = (placement.top + area.y * placement.scale).roundToInt()
                     val right = (placement.left + (area.x + area.width) * placement.scale).roundToInt()

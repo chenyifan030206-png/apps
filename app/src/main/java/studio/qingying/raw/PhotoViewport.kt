@@ -49,7 +49,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val photoBackground = Color(0xFF101010)
+internal val photoBackground = Color(0xFF101010)
 private const val compatiblePreviewEdge = 1024
 
 private data class PreviewRequest(val edits: Edits, val interactive: Boolean) {
@@ -181,11 +181,14 @@ internal fun PhotoViewport(frame: Proxy, model: EditorModel, original: Boolean, 
             }
         }
         if (!displayOnGpu) {
-            val visible = if (before) neutral else bitmap
+            val visible = if (before) neutral ?: bitmap else bitmap
             val image = remember(visible) { visible?.asImageBitmap() }
             if (image != null) Canvas(Modifier.fillMaxSize().semantics {
                 contentDescription = if (before) "修改前的照片" else "照片预览"
             }) {
+                // The retained SurfaceView can contain pixels outside the new crop.
+                // Cover the entire surface before painting the compatible frame.
+                drawRect(photoBackground)
                 val region = currentRegion(IntSize(size.width.roundToInt(), size.height.roundToInt()))
                 val fit = minOf(region.width / image.width, region.height / image.height) * navigation.zoom
                 val width = (fit * image.width).roundToInt().coerceAtLeast(1)
