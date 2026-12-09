@@ -32,7 +32,7 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
 
     fun export(output: File, edits: Edits, format: ExportFormat, quality: Int,
                space: ExportSpace = ExportSpace.SRGB, watermark: WatermarkSpec? = null,
-               logo: Bitmap? = null, editorProxy: Proxy? = null): IntArray {
+               logo: Bitmap? = null, editorProxy: Proxy? = null, workers: Int = 2, task: Long = 0): IntArray {
         val layer = editorTrace("qy.export.watermark_layout") { watermark?.takeIf { it.enabled }?.let { spec ->
             val proxy = editorProxy ?: preview(720)
             val crop = edits.geometry.nativeCrop(proxy.width, proxy.height, edits.crop)
@@ -44,7 +44,7 @@ internal class PhotoFile private constructor(val file: File, private val kind: I
         fun write(bitmap: Bitmap?) = NativeRaw.exportPhoto(file.absolutePath, bitmap,
             kind, output.absolutePath, format.codec, edits.ev, edits.warmth, edits.tint,
             edits.contrast, edits.shadows, edits.highlights, edits.crop, quality, edits.rendererPacket(),
-            space.ordinal, layer?.stamp, layer?.packet())
+            space.ordinal, layer?.stamp, layer?.packet(), workers, task)
         return editorTrace("qy.export.total_native_and_metadata") {
             try {
                 val size = if (kind == ANDROID) withBitmap(null, exportDecode = true, work = ::write) else write(null)

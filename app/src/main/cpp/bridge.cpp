@@ -179,17 +179,22 @@ struct PreviewFrame {
 };
 
 template<class Image>
-jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int codec, int quality) {
+jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int codec, int quality, int workers, ExportControl* control) {
     const NativeTrace trace("qy.export.encoder");
     ExportRowTimings timings;
+    if (control) {
+        control->total.store(image.crop.h);
+        control->phase.store(1);
+    }
     bool ok = false;
     if (codec == 2) {
-        ok = write_tiff(image, path, timings);
+        ok = write_tiff(image, path, timings, workers, control);
     } else {
         using File = std::unique_ptr<FILE, decltype(&fclose)>;
         File out(std::fopen(path, "wb"), fclose);
         if (!out) throw std::runtime_error("无法创建导出文件");
-        ok = codec == 0 ? write_jpeg(image, out.get(), quality, timings) : write_png(image, out.get(), timings);
+        ok = codec == 0 ? write_jpeg(image, out.get(), quality, timings, workers, control)
+            : write_png(image, out.get(), timings, workers, control);
         const NativeTrace write("qy.export.write_close");
         ok = (std::fclose(out.release()) == 0) && ok;
     }
@@ -201,13 +206,13 @@ jintArray encode_frame(JNIEnv* env, const Image& image, const char* path, int co
 }
 template<class Frame>
 jintArray export_frame(JNIEnv* env, const Frame& frame, const char* path, const Parameters& edits,
-                       int codec, int quality, const WatermarkInput* mark) {
+                       int codec, int quality, const WatermarkInput* mark, int workers, ExportControl* control) {
     const auto image = [&] {
         const NativeTrace trace("qy.export.base_prepare");
         return OutputImage<Frame>(frame, edits, false, true);
     }();
-    if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality);
-    return encode_frame(env, image, path, codec, quality);
+    if (mark) return encode_frame(env, WatermarkedImage(image, *mark), path, codec, quality, workers, control);
+    return encode_frame(env, image, path, codec, quality, workers, control);
 }
 } // namespace
 
@@ -292,7 +297,7 @@ extern "C" JNIEXPORT jintArray JNICALL
 Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring path, jobject bitmap,
         jint kind, jstring destination, jint codec, jfloat ev, jfloat warmth, jfloat tint,
         jfloat contrast, jfloat shadows, jfloat highlights, jint crop, jint quality, jfloatArray pro, jint destination_space,
-        jobject stamp, jfloatArray layout) {
+        jobject stamp, jfloatArray layout, jint workers, jlong task) {
     return guarded<jintArray>(env, [&] {
         const Utf input(env, path);
         const Utf output(env, destination);
@@ -311,14 +316,16 @@ Java_studio_qingying_raw_NativeRaw_exportPhoto(JNIEnv* env, jobject, jstring pat
             mark.emplace(WatermarkInput{*stamp_frame, coordinates});
         }
         const auto* watermark = mark ? &*mark : nullptr;
+        auto* control = reinterpret_cast<ExportControl*>(task);
+        const int parallel = std::clamp(int(workers), 0, 4);
         switch (kind) {
-            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality, watermark);
-            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality, watermark);
-            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality, watermark);
-            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality, watermark);
+            case 0: return export_frame(env, RawFrame(input.get(), false), output.get(), edits, codec, quality, watermark, parallel, control);
+            case 1: return export_frame(env, BitmapFrame(env, bitmap), output.get(), edits, codec, quality, watermark, parallel, control);
+            case 2: return export_frame(env, TiffFrame(input.get()), output.get(), edits, codec, quality, watermark, 0, control);
+            case 3: return export_frame(env, LegacyFrame(input.get()), output.get(), edits, codec, quality, watermark, 0, control);
             case 4:
-            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality, watermark);
-            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality, watermark);
+            case 5: return export_frame(env, Jpeg2000Frame(input.get(), kind == 5), output.get(), edits, codec, quality, watermark, 0, control);
+            case 6: return export_frame(env, JpegXlFrame(input.get()), output.get(), edits, codec, quality, watermark, 0, control);
             default: throw std::runtime_error("未知的源照片格式");
         }
     });

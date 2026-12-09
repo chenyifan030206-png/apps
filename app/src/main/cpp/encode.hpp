@@ -1,6 +1,6 @@
 #pragma once
 
-#include "export_trace.hpp"
+#include "export_rows.hpp"
 #include <cstdio>
 #include <jpeglib.h>
 #include <png.h>
@@ -206,7 +206,7 @@ struct WatermarkInput {
 
 template<class Image>
 class WatermarkedImage {
-    const Image& base_;
+    const Image base_;
     const BitmapFrame& stamp_;
     const int border_, footer_;
     const Rgb background_;
@@ -264,9 +264,16 @@ public:
 };
 
 template<class Image>
-bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& timing) {
+bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& timing, int workers, ExportControl* control) {
     const auto& crop = image.crop;
-    std::vector<JSAMPLE> pixels(size_t(crop.w) * 3);
+    auto rows = export_rows<JSAMPLE>(image, 3, workers, timing, control, [](const Image& frame, int y, JSAMPLE* row) {
+        for (int x = 0; x < frame.crop.w; ++x) {
+            const auto p = frame.pixel(x, y);
+            const auto rgb = preview_over_white(p.rgb, p.alpha);
+            for (int c = 0; c < 3; ++c)
+                row[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c], frame.destination) * 255.f));
+        }
+    });
     const auto& profile = output_profile(image.destination);
     auto codec = std::make_unique<jpeg_compress_struct>();
     JpegError error{};
@@ -287,17 +294,18 @@ bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& t
     jpeg_start_compress(codec.get(), TRUE);
     jpeg_write_icc_profile(codec.get(), profile.data(), unsigned(profile.size()));
     while (codec->next_scanline < codec->image_height) {
-        const auto begin = ExportRowTimings::Clock::now();
-        for (int x = 0; x < crop.w; ++x) {
-            const auto p = image.pixel(x, int(codec->next_scanline));
-            const auto rgb = preview_over_white(p.rgb, p.alpha);
-            for (int c = 0; c < 3; ++c) pixels[3 * x + c] = uint8_t(std::lround(export_transfer(rgb[c],image.destination)*255.f));
+        JSAMPROW row = rows.row(int(codec->next_scanline));
+        if (!row) {
+            jpeg_destroy_compress(codec.get());
+            return false;
         }
-        const auto rendered = ExportRowTimings::Clock::now();
-        timing.render += rendered - begin;
-        JSAMPROW row = pixels.data();
-        jpeg_write_scanlines(codec.get(), &row, 1);
-        timing.encode += ExportRowTimings::Clock::now() - rendered;
+        const auto start = ExportRowTimings::Clock::now();
+        if (jpeg_write_scanlines(codec.get(), &row, 1) != 1) {
+            jpeg_destroy_compress(codec.get());
+            return false;
+        }
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(int(codec->next_scanline));
     }
     jpeg_finish_compress(codec.get());
     jpeg_destroy_compress(codec.get());
@@ -305,10 +313,19 @@ bool write_jpeg(const Image& image, FILE* file, int quality, ExportRowTimings& t
 }
 
 template<class Image>
-bool write_png(const Image& image, FILE* file, ExportRowTimings& timing) {
+bool write_png(const Image& image, FILE* file, ExportRowTimings& timing, int workers, ExportControl* control) {
     const auto& crop = image.crop;
     const int channels = image.alpha ? 4 : 3;
-    std::vector<uint8_t> row(size_t(crop.w) * channels);
+    auto rows = export_rows<uint8_t>(image, channels, workers, timing, control,
+        [channels](const Image& frame, int y, uint8_t* row) {
+            for (int x = 0; x < frame.crop.w; ++x) {
+                auto* color = row + size_t(x) * channels;
+                const auto p = frame.pixel(x, y);
+                for (int c = 0; c < 3; ++c)
+                    color[c] = uint8_t(std::lround(export_transfer(p.rgb[c], frame.destination) * 255.f));
+                if (frame.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
+            }
+        });
     auto png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png) return false;
     auto info = png_create_info_struct(png);
@@ -326,17 +343,15 @@ bool write_png(const Image& image, FILE* file, ExportRowTimings& timing) {
     }
     png_write_info(png, info);
     for (int y = 0; y < crop.h; ++y) {
-        const auto begin = ExportRowTimings::Clock::now();
-        for (int x = 0; x < crop.w; ++x) {
-            auto* color = row.data() + size_t(x) * channels;
-            const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = uint8_t(std::lround(export_transfer(p.rgb[c],image.destination)*255.f));
-            if (image.alpha) color[3] = uint8_t(std::lround(p.alpha * 255.f));
+        auto* row = rows.row(y);
+        if (!row) {
+            png_destroy_write_struct(&png, &info);
+            return false;
         }
-        const auto rendered = ExportRowTimings::Clock::now();
-        timing.render += rendered - begin;
-        png_write_row(png, row.data());
-        timing.encode += ExportRowTimings::Clock::now() - rendered;
+        const auto start = ExportRowTimings::Clock::now();
+        png_write_row(png, row);
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(y + 1);
     }
     png_write_end(png, info);
     png_destroy_write_struct(&png, &info);
@@ -344,7 +359,7 @@ bool write_png(const Image& image, FILE* file, ExportRowTimings& timing) {
 }
 
 template<class Image>
-bool write_tiff(const Image& image, const char* path, ExportRowTimings& timing) {
+bool write_tiff(const Image& image, const char* path, ExportRowTimings& timing, int workers, ExportControl* control) {
     const auto file = open_tiff(path, "w");
     if (!file) return false;
     auto* tiff = file.get();
@@ -365,19 +380,25 @@ bool write_tiff(const Image& image, const char* path, ExportRowTimings& timing) 
         return false;
     uint16_t extra = EXTRASAMPLE_UNASSALPHA;
     if (image.alpha && !TIFFSetField(tiff, TIFFTAG_EXTRASAMPLES, 1, &extra)) return false;
-    std::vector<uint16_t> row(size_t(crop.w) * channels);
+    auto rows = export_rows<uint16_t>(image, channels, workers, timing, control,
+        [channels](const Image& frame, int y, uint16_t* row) {
+            for (int x = 0; x < frame.crop.w; ++x) {
+                auto* color = row + size_t(x) * channels;
+                const auto p = frame.pixel(x, y);
+                for (int c = 0; c < 3; ++c)
+                    color[c] = uint16_t(std::lround(export_transfer(p.rgb[c], frame.destination) * 65535.f));
+                if (frame.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
+            }
+        });
     for (int y = 0; y < crop.h; ++y) {
-        const auto begin = ExportRowTimings::Clock::now();
-        for (int x = 0; x < crop.w; ++x) {
-            auto* color = row.data() + size_t(x) * channels;
-            const auto p = image.pixel(x, y);
-            for (int c = 0; c < 3; ++c) color[c] = uint16_t(std::lround(export_transfer(p.rgb[c],image.destination) * 65535.f));
-            if (image.alpha) color[3] = uint16_t(std::lround(p.alpha * 65535.f));
+        auto* row = rows.row(y);
+        if (!row) {
+            return false;
         }
-        const auto rendered = ExportRowTimings::Clock::now();
-        timing.render += rendered - begin;
-        if (TIFFWriteScanline(tiff, row.data(), y, 0) < 0) return false;
-        timing.encode += ExportRowTimings::Clock::now() - rendered;
+        const auto start = ExportRowTimings::Clock::now();
+        if (TIFFWriteScanline(tiff, row, y, 0) < 0) return false;
+        timing.encode += ExportRowTimings::Clock::now() - start;
+        rows.progress(y + 1);
     }
     return TIFFWriteDirectory(tiff) && TIFFFlush(tiff);
 }

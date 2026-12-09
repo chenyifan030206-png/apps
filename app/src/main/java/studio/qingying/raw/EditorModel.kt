@@ -89,7 +89,8 @@ internal object NativeRaw {
     external fun filePreview(path: String, kind: Int, edge: Int = 1400): Proxy
     external fun exportPhoto(path: String, bitmap: Bitmap?, kind: Int, output: String, codec: Int,
                              ev: Float, warmth: Float, tint: Float, contrast: Float, shadows: Float,
-                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?): IntArray
+                             highlights: Float, crop: Int, quality: Int, pro: FloatArray?, destination: Int, stamp: Bitmap?, layout: FloatArray?,
+                             workers: Int, task: Long): IntArray
     external fun createPreviewSource(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean): Long
     external fun closePreviewSource(source: Long)
     external fun renderProfessional(rgb: FloatArray, alpha: FloatArray?, width: Int, height: Int, sceneReferred: Boolean,
