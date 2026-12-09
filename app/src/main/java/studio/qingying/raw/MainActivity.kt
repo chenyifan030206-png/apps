@@ -89,7 +89,7 @@ private fun Studio(model: EditorModel) {
     val photo = model.currentPhoto
     val context = LocalContext.current
     fun select(page: Int) {
-        if (page == 5 && !editing) {
+        if (page == CROP_WORKSPACE_TOOL) {
             model.finishEdit()
             cropping = true
             return
@@ -98,7 +98,7 @@ private fun Studio(model: EditorModel) {
         editing = true
         model.selectTool(page)
     }
-    if (inEditor && cropping && frame != null) {
+    if (inEditor && cropping) {
         val committed = remember(frame) { model.edits }
         CropWorkspace(frame, committed, close = { cropping = false }) { next ->
             if (next != committed) {
