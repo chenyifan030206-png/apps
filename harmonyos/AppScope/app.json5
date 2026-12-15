@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "studio.qingying.raw",
+    "vendor": "Qingying",
+    "versionCode": 100,
+    "versionName": "0.1.0",
+    "icon": "$media:qingying_layered",
+    "label": "$string:app_name"
+  }
+}
