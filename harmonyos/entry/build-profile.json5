@@ -1,0 +1,12 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "externalNativeOptions": {
+      "path": "./src/main/cpp/CMakeLists.txt",
+      "arguments": "-DQY_HOST_TEST=OFF",
+      "cppFlags": "-std=c++17 -fexceptions -frtti",
+      "abiFilters": ["arm64-v8a"]
+    }
+  },
+  "targets": [{"name":"default"}]
+}
